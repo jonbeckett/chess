@@ -3,10 +3,12 @@
  *
  * Owns the game state and everything on screen: the board and pieces,
  * mouse/touch input, the promotion chooser, the side panel (moves,
- * evaluation, controls), the FEN dialog and saving the game between visits.
+ * evaluation, controls), the FEN and PGN dialogs and saving the game
+ * between visits.
  *
  * Talks to:
  *   - core.js (`ChessCore`) for the rules,
+ *   - pgn.js (`ChessPgn`) to read and write whole games,
  *   - engine.js (`createEngineWorker`) for the computer's moves, and
  *   - thinking.js (`ThinkingView`) to draw the engine's lines on the board.
  *
@@ -22,6 +24,7 @@
   'use strict';
 
   const C = ChessCore();
+  const PGN = ChessPgn(C);
   const { Position, WHITE, BLACK, KNIGHT, BISHOP, ROOK, QUEEN, START_FEN, F_CAPTURE,
           PIECE_LETTERS, FILE_CHARS, WHITE_WINS, BLACK_WINS, DRAW,
           SQUARES, colourOf, typeOf, opponent, sideIndex, fileOf, rankOf,
@@ -126,6 +129,14 @@
     fenSide: $('fen-side'),
     fenLoad: $('fen-load'),
     fenCopy: $('fen-copy'),
+    // PGN dialog
+    pgnDialog: $('pgn-dialog'),
+    pgnForm: $('pgn-form'),
+    pgnInput: $('pgn-input'),
+    pgnMsg: $('pgn-msg'),
+    pgnSide: $('pgn-side'),
+    pgnLoad: $('pgn-load'),
+    pgnCopy: $('pgn-copy'),
   };
 
   // ===================================================================
@@ -584,13 +595,17 @@
     maybeStartEngine();
   }
 
-  /** Start a new game from `fen`, or from the initial position. */
-  function newGame(fen) {
+  /**
+   * Start a new game from `fen`, or from the initial position, optionally
+   * with `moves` (UCI) already played (a loaded PGN).
+   */
+  function newGame(fen, moves = []) {
     cancelEngine();
     hidePromotion();
     state.startFen = typeof fen === 'string' ? fen : START_FEN;
     state.pos = new Position(state.startFen);
     state.history = [];
+    replayMoves(moves);
     state.selected = -1;
     state.info = null;
     renderInfo();
@@ -637,11 +652,25 @@
     maybeStartEngine();  // it may now be the computer's turn
   }
 
-  /** Start a new game from a FEN, with the human playing `side`. */
-  function loadPosition(fen, side) {
+  /** Start a new game from a FEN (plus any moves from a PGN), with the human playing `side`. */
+  function loadPosition(fen, side, moves = []) {
     cancelEngine();
     applyPlayer(side);
-    newGame(fen);
+    newGame(fen, moves);
+  }
+
+  /**
+   * Play UCI `moves` onto the current game, without animation or engine.
+   * Stops at the first one that isn't legal.
+   */
+  function replayMoves(moves) {
+    for (const uci of moves) {
+      const m = state.pos.moveFromUci(uci);
+      if (!m) break;
+      const san = state.pos.san(m);
+      state.pos.make(m);
+      state.history.push({ move: m, san, uci });
+    }
   }
 
   /** Turn the board round (display only; who plays which colour doesn't change). */
@@ -1018,14 +1047,7 @@
     let moves = [];
     try { moves = JSON.parse(store.get(STORAGE_KEYS.moves) || '[]'); } catch (_) { /* corrupt: start fresh */ }
     if (!Array.isArray(moves)) moves = [];
-    // Replay up to the first move that no longer makes sense.
-    for (const uci of moves) {
-      const m = state.pos.moveFromUci(uci);
-      if (!m) break;
-      const san = state.pos.san(m);
-      state.pos.make(m);
-      state.history.push({ move: m, san, uci });
-    }
+    replayMoves(moves);  // up to the first move that no longer makes sense
 
     const speed = store.get(STORAGE_KEYS.thinkSpeed);
     setThinkSpeed(speed !== null && SPEEDS[+speed] ? +speed : DEFAULT_SPEED);
@@ -1049,7 +1071,7 @@
   function validateFenInput() {
     const r = C.validateFen(dom.fenInput.value);
     dom.fenMsg.textContent = '';
-    dom.fenMsg.className = 'fen-msg ' + (r.ok ? 'ok' : 'error');
+    dom.fenMsg.className = 'dialog-msg ' + (r.ok ? 'ok' : 'error');
     dom.fenInput.classList.toggle('invalid', !r.ok);
     dom.fenLoad.disabled = !r.ok;
     if (!r.ok) { dom.fenMsg.textContent = r.error; return r; }
@@ -1077,15 +1099,110 @@
     loadPosition(r.fen, side);
   }
 
-  async function copyFen() {
-    dom.fenInput.select();
+  /** Copy a dialog's text box to the clipboard; the button confirms for a moment. */
+  async function copyText(input, button) {
+    input.select();
     try {
-      await navigator.clipboard.writeText(dom.fenInput.value.trim());
+      await navigator.clipboard.writeText(input.value.trim());
     } catch (_) {
       document.execCommand('copy');  // older browsers, or no clipboard permission on file://
     }
-    dom.fenCopy.textContent = 'Copied ✓';
-    setTimeout(() => { dom.fenCopy.textContent = 'Copy'; }, 1200);
+    button.textContent = 'Copied ✓';
+    setTimeout(() => { button.textContent = 'Copy'; }, 1200);
+  }
+
+  // ===================================================================
+  // PGN dialog
+  // ===================================================================
+
+  /** The current game as PGN. */
+  function currentPgn() {
+    const computer = `Computer (level ${state.level + 1})`;
+    return PGN.writePgn({
+      headers: {
+        Event: 'Casual game',
+        Site: '?',
+        Date: PGN.pgnDate(new Date()),
+        Round: '-',
+        White: state.player === WHITE ? 'You' : computer,
+        Black: state.player === BLACK ? 'You' : computer,
+      },
+      startFen: state.startFen,
+      sans: state.history.map(h => h.san),
+      result: state.over ? state.over.result : '*',
+    });
+  }
+
+  /** Open the dialog showing `text`, or the current game. */
+  function openPgnDialog(text) {
+    dom.pgnInput.value = text !== undefined ? text : currentPgn();
+    validatePgnInput();
+    if (!dom.pgnDialog.open) dom.pgnDialog.showModal();
+    dom.pgnInput.focus();
+    dom.pgnInput.setSelectionRange(0, 0);
+    dom.pgnInput.scrollTop = 0;
+  }
+
+  /**
+   * Parse the text box as the user types and say what loading it would
+   * give. On success the result also carries `endTurn`, the side to move
+   * after the last move.
+   */
+  function validatePgnInput() {
+    const r = PGN.readPgn(dom.pgnInput.value);
+    dom.pgnMsg.textContent = '';
+    dom.pgnMsg.className = 'dialog-msg ' + (r.ok ? 'ok' : 'error');
+    dom.pgnInput.classList.toggle('invalid', !r.ok);
+    dom.pgnLoad.disabled = !r.ok;
+    if (!r.ok) { dom.pgnMsg.textContent = r.error; return r; }
+
+    // Play it through to describe where it ends, e.g. "ends with 10... Nbd7".
+    const pos = new Position(r.startFen);
+    let lastMove = 'no moves';
+    r.moves.forEach((uci, i) => {
+      const m = pos.moveFromUci(uci);
+      if (i === r.moves.length - 1) {
+        lastMove = `ends with ${pos.fullmove}${pos.turn === WHITE ? '.' : '...'} ${pos.san(m)}`;
+      }
+      pos.make(m);
+    });
+    r.endTurn = pos.turn;
+    const status = pos.status();
+    let ending = `${colourName(pos.turn)} to move`;
+    if (status.over) ending = `game over (${status.reason})`;
+    else if (r.result && r.result !== '*') ending = `recorded result ${r.result}; ${ending}`;
+    dom.pgnMsg.textContent = `Valid game: ${lastMove}, ${ending}.`;
+
+    for (const warning of r.warnings) {
+      const span = document.createElement('span');
+      span.className = 'warn';
+      span.textContent = '⚠ ' + warning;
+      dom.pgnMsg.append(span);
+    }
+    return r;
+  }
+
+  function onPgnSubmit(e) {
+    e.preventDefault();
+    const r = validatePgnInput();
+    if (!r.ok) return;
+    // "turn" means: play the side to move at the end of the game.
+    const side = dom.pgnSide.value === 'turn' ? r.endTurn : +dom.pgnSide.value;
+    dom.pgnDialog.close();
+    loadPosition(r.startFen, side, r.moves);
+  }
+
+  /** Save the dialog's PGN as a .pgn file (works from file:// too). */
+  function downloadPgn() {
+    const text = dom.pgnInput.value.trim() + '\n';
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/x-chess-pgn' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `chess-${PGN.pgnDate(new Date()).replace(/\./g, '-')}.pgn`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   // ===================================================================
@@ -1094,7 +1211,7 @@
 
   /** F flip · ← take back · Esc deselect · S skip thinking. */
   function onKeyDown(e) {
-    if (dom.fenDialog.open || e.target.closest('select, input, textarea')) return;
+    if (dom.fenDialog.open || dom.pgnDialog.open || e.target.closest('select, input, textarea')) return;
     const key = (e.key || '').toLowerCase();  // autofill can send keydown with no key
     if (key === 'f') flipBoard();
     else if (e.key === 'ArrowLeft') takeBack();
@@ -1102,11 +1219,18 @@
     else if (key === 's') skipThinking();
   }
 
-  /** Pasting something FEN-like (seven slashes) anywhere opens the dialog with it. */
+  /**
+   * Pasting anywhere on the page: a PGN (header tags, or a numbered move
+   * list) opens the PGN dialog with it; a FEN (seven slashes) opens the
+   * FEN dialog. PGN is checked first because its FEN tag has slashes too.
+   */
   function onPaste(e) {
     if (e.target.closest('input, textarea, select')) return;
     const text = (e.clipboardData || window.clipboardData).getData('text').trim();
-    if ((text.match(/\//g) || []).length === 7) {
+    if (/^\[\s*\w+\s+"/.test(text) || /^1\.\s*[a-hNBRQKO0]/.test(text)) {
+      e.preventDefault();
+      openPgnDialog(text);
+    } else if ((text.match(/\//g) || []).length === 7) {
       e.preventDefault();
       openFenDialog(text);
     }
@@ -1167,9 +1291,20 @@
       validateFenInput();
       dom.fenInput.focus();
     });
-    dom.fenCopy.addEventListener('click', copyFen);
+    dom.fenCopy.addEventListener('click', () => copyText(dom.fenInput, dom.fenCopy));
     dom.fenDialog.addEventListener('click', (e) => {
       if (e.target === dom.fenDialog) dom.fenDialog.close();  // click on the backdrop
+    });
+
+    // PGN dialog
+    $('pgn-open').addEventListener('click', () => openPgnDialog());
+    dom.pgnInput.addEventListener('input', validatePgnInput);
+    dom.pgnForm.addEventListener('submit', onPgnSubmit);
+    $('pgn-cancel').addEventListener('click', () => dom.pgnDialog.close());
+    dom.pgnCopy.addEventListener('click', () => copyText(dom.pgnInput, dom.pgnCopy));
+    $('pgn-download').addEventListener('click', downloadPgn);
+    dom.pgnDialog.addEventListener('click', (e) => {
+      if (e.target === dom.pgnDialog) dom.pgnDialog.close();  // click on the backdrop
     });
 
     // Page-wide
@@ -1196,9 +1331,20 @@
 
   init();
 
-  // Console helpers, for experimenting: chess.state, chess.loadFen('<fen>').
+  // Console helpers, for experimenting: chess.state, chess.loadFen('<fen>'),
+  // chess.pgn(), chess.loadPgn('<pgn>').
   window.chess = {
-    state, C, LEVELS, think,
+    state, C, PGN, LEVELS, think,
+    /** The current game as PGN text. */
+    pgn: currentPgn,
+    /** Load a PGN game; you play the side to move at its end. Throws if it can't be read. */
+    loadPgn(text) {
+      const r = PGN.readPgn(text);
+      if (!r.ok) throw new Error(r.error);
+      const pos = new Position(r.startFen);
+      for (const uci of r.moves) pos.make(pos.moveFromUci(uci));
+      loadPosition(r.startFen, pos.turn, r.moves);
+    },
     /** Start a new game from `fen`. Throws if it's not valid. */
     loadFen(fen) {
       const r = C.validateFen(fen);

@@ -11,7 +11,9 @@
   --selected: rgba(20, 85, 30, 0.5);
   --anim: 260ms;
   --eval-w: 22px;
-  --board-size: min(calc(100vh - 100px), calc(100vw - 440px), 760px);
+  --panel-w: 360px;
+  /* The board takes what's left beside the panel (+ padding, gap and eval bar). */
+  --board-size: min(calc(100vh - 100px), calc(100vw - var(--panel-w) - 120px), 760px);
 }
 
 * { box-sizing: border-box; }
@@ -154,7 +156,7 @@ body {
 
 /* ------------------------------------------------------------ panel ---- */
 .panel {
-  width: 320px;
+  width: var(--panel-w);
   height: var(--board-size);
   margin: 28px 0;   /* matches the player bars above and below the board */
   display: flex; flex-direction: column;
@@ -184,7 +186,7 @@ button:hover:not(:disabled) { background: #4a4845; }
 button:disabled { opacity: .45; cursor: default; }
 button.primary { background: var(--accent); border-color: transparent; color: #fff; font-weight: 600; }
 button.primary:hover { background: #8cb65a; }
-.buttons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.buttons { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
 .buttons button { padding: 6px 6px; }
 .segmented { display: flex; }
 .segmented button { border-radius: 0; min-width: 84px; }
@@ -284,8 +286,8 @@ button.primary:hover { background: #8cb65a; }
   :root { --eval-w: 14px; --board-size: min(calc(96vw - 24px), 70vh); }
 }
 
-/* --------------------------------------------------------- FEN dialog --- */
-.fen-dialog {
+/* ------------------------------------------------- FEN / PGN dialogs --- */
+.io-dialog {
   width: min(560px, 92vw);
   padding: 18px 20px;
   color: var(--text);
@@ -294,22 +296,23 @@ button.primary:hover { background: #8cb65a; }
   border-radius: 8px;
   box-shadow: 0 16px 50px rgba(0, 0, 0, .6);
 }
-.fen-dialog::backdrop { background: rgba(0, 0, 0, .55); }
-.fen-dialog form { display: grid; gap: 10px; }
-.fen-dialog h2 { margin: 0; font-size: 18px; font-weight: 600; }
-.fen-dialog .hint { margin: -4px 0 0; color: var(--muted); font-size: 13px; }
-.fen-dialog textarea {
+#pgn-dialog { width: min(720px, 92vw); }  /* fits PGN's 80-column lines */
+.io-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+.io-dialog form { display: grid; gap: 10px; }
+.io-dialog h2 { margin: 0; font-size: 18px; font-weight: 600; }
+.io-dialog .hint { margin: -4px 0 0; color: var(--muted); font-size: 13px; }
+.io-dialog textarea {
   width: 100%; resize: vertical;
   font: 14px/1.4 ui-monospace, "Cascadia Mono", Consolas, monospace;
   color: var(--text); background: #2b2a28;
   border: 1px solid #ffffff20; border-radius: 4px; padding: 8px 10px;
 }
-.fen-dialog textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
-.fen-dialog textarea.invalid:focus { outline-color: #d9534f; }
-.fen-msg { min-height: 1.3em; font-size: 13px; color: var(--muted); }
-.fen-msg.error { color: #ff8a80; }
-.fen-msg.ok { color: #a5d67c; }
-.fen-msg .warn { display: block; color: #e8c46a; }
+.io-dialog textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.io-dialog textarea.invalid:focus { outline-color: #d9534f; }
+.dialog-msg { min-height: 1.3em; font-size: 13px; color: var(--muted); }
+.dialog-msg.error { color: #ff8a80; }
+.dialog-msg.ok { color: #a5d67c; }
+.dialog-msg .warn { display: block; color: #e8c46a; }
 .dialog-buttons { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 .dialog-buttons .spacer { flex: 1; }
 .moves td.ellipsis { color: var(--muted); }

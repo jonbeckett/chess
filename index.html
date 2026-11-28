@@ -51,6 +51,7 @@
           <button id="undo" title="Take back your last move (←)">Back</button>
           <button id="flip" title="Flip board (F)">Flip</button>
           <button id="fen-open" title="Import or copy a position as FEN (or just paste one with Ctrl+V)">Fen</button>
+          <button id="pgn-open" title="Import or export the whole game as PGN (or just paste one with Ctrl+V)">Pgn</button>
         </div>
       </div>
 
@@ -86,12 +87,12 @@
     </aside>
   </main>
 
-  <dialog class="fen-dialog" id="fen-dialog">
+  <dialog class="io-dialog" id="fen-dialog">
     <form method="dialog" id="fen-form">
       <h2>Position (FEN)</h2>
       <p class="hint">Paste a FEN to set up a position, or copy the current one.</p>
       <textarea id="fen-input" rows="3" spellcheck="false" autocomplete="off"></textarea>
-      <div class="fen-msg" id="fen-msg"></div>
+      <div class="dialog-msg" id="fen-msg"></div>
       <div class="field">
         <span>You play</span>
         <select id="fen-side">
@@ -110,9 +111,34 @@
     </form>
   </dialog>
 
+  <dialog class="io-dialog" id="pgn-dialog">
+    <form method="dialog" id="pgn-form">
+      <h2>Game (PGN)</h2>
+      <p class="hint">Copy or download this game, or paste a PGN to load a game and carry on from its last move.</p>
+      <textarea id="pgn-input" rows="12" spellcheck="false" autocomplete="off"></textarea>
+      <div class="dialog-msg" id="pgn-msg"></div>
+      <div class="field">
+        <span>You play</span>
+        <select id="pgn-side">
+          <option value="turn">Side to move</option>
+          <option value="0">White</option>
+          <option value="8">Black</option>
+        </select>
+      </div>
+      <div class="dialog-buttons">
+        <button type="button" id="pgn-copy">Copy</button>
+        <button type="button" id="pgn-download">Download</button>
+        <span class="spacer"></span>
+        <button type="button" id="pgn-cancel">Cancel</button>
+        <button type="submit" id="pgn-load" class="primary">Load</button>
+      </div>
+    </form>
+  </dialog>
+
   <script src="js/core.js"></script>
   <script src="js/engine.js"></script>
   <script src="js/thinking.js"></script>
+  <script src="js/pgn.js"></script>
   <script src="js/ui.js"></script>
 </body>
 </html>

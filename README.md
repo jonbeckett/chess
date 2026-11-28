@@ -13,10 +13,12 @@ Open `index.html` directly in a browser, or serve the folder (`npx serve .`).
 |---|---|
 | `js/core.js` | Rules: 0x88 board, move generation, make/unmake, Zobrist hashing, SAN/UCI/FEN, game-end detection. Shared by page and engine. |
 | `js/engine.js` | Search engine, run in a Web Worker (built from source text so it also works from `file://`). Iterative deepening PVS alpha-beta, transposition table, quiescence, null-move pruning, LMR, killer/history ordering, tapered PST evaluation. |
-| `js/ui.js` | Board rendering, click/drag input, animation, promotion chooser, move table, levels, side switching. |
+| `js/thinking.js` | Draws the engine's candidate lines on the board. |
+| `js/pgn.js` | PGN import and export. Page only (the engine doesn't load it). |
+| `js/ui.js` | Board rendering, click/drag input, animation, promotion chooser, move table, levels, side switching, FEN and PGN dialogs. |
 | `css/style.css` | Layout and board styling. |
 | `pieces/` | Merida piece set (SVG). |
-| `test/` | `node test/perft.js` (move-generator correctness), `node test/engine-test.js` (tactics / speed). |
+| `test/` | `node test/perft.js` (move-generator correctness), `node test/engine-test.js` (tactics / speed), `node test/fen-test.js`, `node test/pgn-test.js`. |
 
 ## Engine protocol
 
@@ -43,6 +45,22 @@ The engine always searches at full speed. The UI queues its messages and replays
 Missing trailing fields get defaults. Castling rights and the en passant square are trimmed to what the position allows, with a warning. You choose which side to play: by default, the side to move. Move numbering continues from the FEN's move number. A game that starts with Black to move opens with "N. … move".
 
 Console helpers: `chess.state`, `chess.loadFen('<fen>')`. Tests: `node test/fen-test.js`.
+
+## Games (PGN)
+
+**Pgn** opens a dialog with the whole game as PGN, which you can copy or download as a `.pgn` file. You can also paste a PGN there, or press Ctrl+V anywhere on the page, to load a game and carry on playing from its last move. As with FEN, you choose which side to play; by default it's the side to move.
+
+Reading is forgiving, because PGN from other sites and programs varies. It accepts:
+
+- comments, variations, NAGs (`$1`) and annotations (`!?`), which are skipped
+- castling written `0-0`
+- a missing `x` or `=`, or a disambiguation that isn't needed
+- a bare move list with no headers
+- a `[FEN "..."]` tag for games from a set-up position
+
+Only the first game of a multi-game file is read. Errors give the move number, e.g. `2. Kf3: isn't legal here.`
+
+Console helpers: `chess.pgn()`, `chess.loadPgn('<pgn>')`. Tests: `node test/pgn-test.js`.
 
 ## Credits
 
