@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chess</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <main class="app">
+    <section class="board-area">
+      <div class="player-bar" id="top-bar"><span class="dot"></span><span class="name"></span></div>
+      <div class="board-row">
+      <div class="eval-bar" id="eval-bar" title="Evaluation (White's point of view)">
+        <div class="eval-fill" id="eval-fill"></div>
+        <div class="eval-mid"></div>
+        <span class="eval-label" id="eval-label"></span>
+      </div>
+      <div class="board" id="board">
+        <div class="squares" id="squares"></div>
+        <div class="pieces" id="pieces"></div>
+        <!-- Reserved for engine "thinking" lines (board coordinates 0..8) -->
+        <svg class="overlay" id="overlay" viewBox="0 0 8 8" preserveAspectRatio="none"></svg>
+        <div class="promo" id="promo" hidden></div>
+        <div class="result-banner" id="result" hidden></div>
+      </div>
+      </div>
+      <div class="player-bar" id="bottom-bar"><span class="dot"></span><span class="name"></span></div>
+    </section>
+
+    <aside class="panel">
+      <header>
+        <h1>Chess</h1>
+        <div class="status" id="status">Your move</div>
+      </header>
+
+      <div class="controls">
+        <label class="field">
+          <span>Level</span>
+          <select id="level"></select>
+        </label>
+        <div class="field">
+          <span>You play</span>
+          <div class="segmented" id="side">
+            <button data-side="0" class="on">White</button>
+            <button data-side="8">Black</button>
+          </div>
+        </div>
+        <div class="buttons">
+          <button id="new-game" class="primary" title="Start a new game">New</button>
+          <button id="undo" title="Take back your last move (←)">Back</button>
+          <button id="flip" title="Flip board (F)">Flip</button>
+          <button id="fen-open" title="Import or copy a position as FEN (or just paste one with Ctrl+V)">Fen</button>
+        </div>
+      </div>
+
+      <div class="thinking-controls">
+        <div class="field">
+          <label class="check"><input type="checkbox" id="show-thinking"> Show thinking</label>
+          <button id="skip" title="Stop replaying and let the computer move (S)" disabled>Skip ▸▸</button>
+        </div>
+        <div class="field speed">
+          <span>Speed</span>
+          <input type="range" id="think-speed" min="0" max="7" step="1">
+          <span id="think-speed-label" class="speed-label"></span>
+        </div>
+        <div class="legend">
+          <span><i class="sw us"></i>computer</span>
+          <span><i class="sw them"></i>replies</span>
+          <span><i class="sw pv"></i>best line</span>
+          <span class="think-count" id="think-count"></span>
+        </div>
+      </div>
+
+      <div class="engine-info" id="engine-info">
+        <div class="eval"><span id="eval-val">0.00</span><span class="eval-meta" id="eval-meta"></span></div>
+        <div class="pv" id="pv"></div>
+      </div>
+
+      <div class="moves-wrap" id="moves-wrap">
+        <table class="moves">
+          <thead><tr><th>#</th><th>White</th><th>Black</th></tr></thead>
+          <tbody id="moves"></tbody>
+        </table>
+      </div>
+    </aside>
+  </main>
+
+  <dialog class="fen-dialog" id="fen-dialog">
+    <form method="dialog" id="fen-form">
+      <h2>Position (FEN)</h2>
+      <p class="hint">Paste a FEN to set up a position, or copy the current one.</p>
+      <textarea id="fen-input" rows="3" spellcheck="false" autocomplete="off"></textarea>
+      <div class="fen-msg" id="fen-msg"></div>
+      <div class="field">
+        <span>You play</span>
+        <select id="fen-side">
+          <option value="turn">Side to move</option>
+          <option value="0">White</option>
+          <option value="8">Black</option>
+        </select>
+      </div>
+      <div class="dialog-buttons">
+        <button type="button" id="fen-copy">Copy</button>
+        <button type="button" id="fen-startpos">Start position</button>
+        <span class="spacer"></span>
+        <button type="button" id="fen-cancel">Cancel</button>
+        <button type="submit" id="fen-load" class="primary">Load</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="js/core.js"></script>
+  <script src="js/engine.js"></script>
+  <script src="js/thinking.js"></script>
+  <script src="js/ui.js"></script>
+</body>
+</html>
