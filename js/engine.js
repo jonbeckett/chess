@@ -1,32 +1,91 @@
-/*
- * Search engine. Runs inside a Web Worker built from
- *   ChessCore.toString() + EngineMain.toString()
- * (see createEngineWorker below), so it never blocks the page.
+/**
+ * @file Search engine.
  *
- * Protocol (postMessage):
- *   in : { cmd: 'go', id, fen, moves: [uci...], opts: { depth, time, noise } }
- *   out: { type: 'info', id, depth, score, nodes, time, pv: [uci...], san: [san...] }
- *        { type: 'line', id, depth, moves: [uci...] }   (only when opts.lines)
- *        { type: 'bestmove', id, move: uci, score }
- *   'line' messages stream every distinct variation the search looks at:
- *   after each root move is searched, its expected continuation is read
- *   back from the transposition table.
- *   score is centipawns from the side-to-move's point of view; mate scores
- *   are reported as { mate: n } (positive = side to move mates).
+ * Runs inside a Web Worker so a long search never blocks the page. The
+ * worker is built from source text, `ChessCore.toString() +
+ * EngineMain.toString()` (see {@link createEngineWorker}). So, like core.js,
+ * {@link EngineMain} must be self-contained apart from `ChessCore`.
+ *
+ * ## Protocol (postMessage)
+ *
+ * In:
+ *
+ *     { cmd: 'go', id, fen, moves: [uci, ...], opts }
+ *
+ *   `fen` + `moves` is the game so far (the moves are replayed so
+ *   repetitions are detected). `opts`:
+ *     depth  maximum depth in plies (default: as deep as time allows)
+ *     time   time budget in ms (default 60 000)
+ *     noise  +/- random centipawns added to evaluations (weakens play)
+ *     lines  if true, also stream 'line' messages
+ *
+ * Out:
+ *
+ *     { type: 'info', id, depth, score, nodes, time, pv: [uci...], san: [san...] }
+ *         after every completed depth
+ *     { type: 'line', id, depth, moves: [uci...] }
+ *         only with opts.lines: after each root move is searched, that move
+ *         plus its expected continuation (read back from the transposition
+ *         table). Each distinct line is sent once per search.
+ *     { type: 'bestmove', id, move: uci | null, score }
+ *         when the search ends
+ *
+ * Scores are from the side to move's point of view: `{ cp: n }` in
+ * centipawns, or `{ mate: n }` for a forced mate in n moves (positive
+ * means the side to move delivers it).
+ *
+ * ## Algorithm
+ * Iterative deepening, principal variation search (alpha-beta with null
+ * windows), a transposition table, quiescence search on captures, check
+ * extensions, null-move pruning, late move reductions, mate-distance
+ * pruning, and move ordering by TT move, MVV-LVA, killers and history.
+ * Evaluation is tapered between middlegame and endgame piece-square tables,
+ * plus a few pawn-structure and piece terms.
  */
 function EngineMain() {
   'use strict';
+
   const C = ChessCore();
-  const { Position, WHITE, PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
-          F_CAPTURE, F_PROMO } = C;
+  const { Position, SQUARES, WHITE, BLACK, PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING,
+          F_CAPTURE, F_PROMO, colourOf, typeOf, sideIndex,
+          moveFrom, moveTo, movePromo, moveFlags } = C;
 
-  const INF = 32000, MATE = 30000, MAX_PLY = 96;
+  // ===================================================================
+  // Search limits and score scale
+  // ===================================================================
 
-  // ---------------------------------------------------------------- eval --
-  const VAL = [0, 100, 320, 330, 500, 900, 0];
-  const PHASE_W = [0, 0, 1, 1, 2, 4, 0];
+  const INF = 32000;              // above any real score
+  const MATE = 30000;             // score for "mate now"; mate in n plies = MATE - n
+  const MATE_BOUND = MATE - 200;  // |score| above this is a mate score
+  const MAX_PLY = 96;             // deepest ply the search will ever reach
+  const NODE_CHECK_MASK = 2047;   // check the clock every 2048 nodes
 
-  // Piece-square tables (Michniewski "simplified evaluation"), a8..h8 first.
+  // ===================================================================
+  // Evaluation
+  // ===================================================================
+
+  /* ---- Material and game phase ---- */
+  const PIECE_VALUE = [0, 100, 320, 330, 500, 900, 0];  // indexed by piece type
+  // Phase = sum of these over the pieces on the board, capped at 24 (the
+  // starting total). 24 is pure middlegame, 0 is a bare endgame.
+  const PHASE_WEIGHT = [0, 0, 1, 1, 2, 4, 0];
+  const PHASE_MAX = 24;
+
+  /* ---- Positional terms, in centipawns [middlegame, endgame] ---- */
+  const ISOLATED_PAWN = [12, 15];  // penalty: no friendly pawn on either neighbouring file
+  const DOUBLED_PAWN = [10, 20];   // penalty per extra pawn on a file
+  const ROOK_OPEN_FILE = 20;       // no pawns on the file (endgame gets half)
+  const ROOK_HALF_OPEN_FILE = 10;  // no friendly pawns on the file (endgame gets half)
+  const BISHOP_PAIR = [30, 40];
+  const TEMPO = 10;                // bonus for being the side to move
+  /** Passed pawn bonus by relative rank (endgame value; middlegame gets half). */
+  const PASSED_PAWN = [0, 5, 10, 20, 35, 60, 100, 0];
+
+  /*
+   * Piece-square tables, from Tomasz Michniewski's "Simplified Evaluation
+   * Function". Written from White's point of view with rank 8 on the first
+   * row (a8..h8), so they read like a board diagram.
+   */
   const PST = {
     [PAWN]: [
        0,  0,  0,  0,  0,  0,  0,  0,
@@ -73,6 +132,7 @@ function EngineMain() {
      -10,  5,  5,  5,  5,  5,  0,-10,
      -10,  0,  5,  0,  0,  0,  0,-10,
      -20,-10,-10, -5, -5,-10,-10,-20],
+    // King, middlegame: stay castled behind the pawns.
     [KING]: [
      -30,-40,-40,-50,-50,-40,-40,-30,
      -30,-40,-40,-50,-50,-40,-40,-30,
@@ -83,7 +143,8 @@ function EngineMain() {
       20, 20,  0,  0,  0,  0, 20, 20,
       20, 30, 10,  0,  0, 10, 30, 20],
   };
-  const KING_EG = [
+  /** King, endgame: come to the centre. */
+  const KING_ENDGAME_PST = [
      -50,-40,-30,-20,-20,-30,-40,-50,
      -30,-20,-10,  0,  0,-10,-20,-30,
      -30,-10, 20, 30, 30, 20,-10,-30,
@@ -92,178 +153,310 @@ function EngineMain() {
      -30,-10, 20, 30, 30, 20,-10,-30,
      -30,-30,  0,  0,  0,  0,-30,-30,
      -50,-30,-30,-30,-30,-30,-30,-50];
-  const PASSED = [0, 5, 10, 20, 35, 60, 100, 0]; // by relative rank
 
-  // MG / EG tables indexed [piece * 128 + sq], white-positive, material included.
-  const MG = new Int16Array(16 * 128), EG = new Int16Array(16 * 128);
-  for (let t = PAWN; t <= KING; t++) {
-    for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
-      const sq = r * 16 + f;
-      const wi = (7 - r) * 8 + f, bi = r * 8 + f;
-      const mgW = VAL[t] + PST[t][wi], mgB = VAL[t] + PST[t][bi];
-      let egW = mgW, egB = mgB;
-      if (t === KING) { egW = KING_EG[wi]; egB = KING_EG[bi]; }
-      if (t === PAWN) { egW = VAL[t] + 10 + r * 6; egB = VAL[t] + 10 + (7 - r) * 6; }
-      MG[(WHITE | t) * 128 + sq] = mgW;  EG[(WHITE | t) * 128 + sq] = egW;
-      MG[(8 | t) * 128 + sq] = -mgB;     EG[(8 | t) * 128 + sq] = -egB;
+  /*
+   * Combined lookup tables, indexed [piece * 128 + 0x88 square]: material
+   * plus piece-square value, positive for White and negative for Black.
+   * The evaluation sums one entry per piece from each table and blends the
+   * totals by game phase.
+   */
+  const MG_TABLE = new Int16Array(16 * 128), EG_TABLE = new Int16Array(16 * 128);
+  for (let type = PAWN; type <= KING; type++) {
+    for (let rank = 0; rank < 8; rank++) for (let file = 0; file < 8; file++) {
+      const sq = rank * 16 + file;
+      // PST row 0 is rank 8: White reads it flipped, Black reads it as is.
+      const whiteIdx = (7 - rank) * 8 + file, blackIdx = rank * 8 + file;
+      const mgWhite = PIECE_VALUE[type] + PST[type][whiteIdx];
+      const mgBlack = PIECE_VALUE[type] + PST[type][blackIdx];
+      let egWhite = mgWhite, egBlack = mgBlack;
+      if (type === KING) {
+        egWhite = KING_ENDGAME_PST[whiteIdx];
+        egBlack = KING_ENDGAME_PST[blackIdx];
+      }
+      if (type === PAWN) {
+        // In the endgame a pawn is simply worth more the further it has gone.
+        egWhite = PIECE_VALUE[type] + 10 + rank * 6;
+        egBlack = PIECE_VALUE[type] + 10 + (7 - rank) * 6;
+      }
+      MG_TABLE[(WHITE | type) * 128 + sq] = mgWhite;  EG_TABLE[(WHITE | type) * 128 + sq] = egWhite;
+      MG_TABLE[(BLACK | type) * 128 + sq] = -mgBlack;  EG_TABLE[(BLACK | type) * 128 + sq] = -egBlack;
     }
   }
 
-  let noise = 0, noiseSeed = 0;
-  const pawnFiles = [new Int8Array(10), new Int8Array(10)];   // counts, files shifted by 1
-  const pawnMaxRank = [new Int8Array(10), new Int8Array(10)]; // most advanced (relative)
-  const pawnMinRank = [new Int8Array(10), new Int8Array(10)]; // least advanced (relative)
-  const pawnSqs = [[], []];
+  /*
+   * Scratch space for pawn-structure evaluation, reused on every call to
+   * avoid allocating. Each is per side [White, Black] and indexed by
+   * file + 1, so files -1 and 8 are always-empty padding and the
+   * neighbouring files of any pawn can be read without bounds checks.
+   * Ranks are relative: 0 is the side's own back rank.
+   */
+  const pawnCount = [new Int8Array(10), new Int8Array(10)];
+  const pawnMinRank = [new Int8Array(10), new Int8Array(10)];  // least advanced (8 = none)
+  const pawnSquares = [[], []];
+  const rookSquares = [];  // flat pairs: piece, square, piece, square...
 
+  /** Evaluation noise: +/- this many centipawns (0 = off). Set per search. */
+  let noise = 0;
+  let noiseSeed = 0;
+
+  /**
+   * Static evaluation of `pos`, in centipawns from the side to move's point
+   * of view.
+   */
   function evaluate(pos) {
     const b = pos.board;
     let mg = 0, eg = 0, phase = 0;
-    let wB = 0, bB = 0;
-    const pf = pawnFiles, pmax = pawnMaxRank, pmin = pawnMinRank;
-    pf[0].fill(0); pf[1].fill(0); pmax[0].fill(0); pmax[1].fill(0);
-    pmin[0].fill(8); pmin[1].fill(8);
-    pawnSqs[0].length = 0; pawnSqs[1].length = 0;
-    const rooks = [];
+    let whiteBishops = 0, blackBishops = 0;
+    for (let s = 0; s < 2; s++) {
+      pawnCount[s].fill(0); pawnMinRank[s].fill(8);
+      pawnSquares[s].length = 0;
+    }
+    rookSquares.length = 0;
 
-    for (let sq = 0; sq < 128; sq++) {
-      if (sq & 0x88) { sq += 7; continue; }
-      const p = b[sq];
-      if (!p) continue;
-      const i = p * 128 + sq;
-      mg += MG[i]; eg += EG[i];
-      const t = p & 7, c = p >> 3;
-      phase += PHASE_W[t];
-      if (t === PAWN) {
-        const f = (sq & 7) + 1, rr = c ? 7 - (sq >> 4) : (sq >> 4);
-        pf[c][f]++;
-        if (rr > pmax[c][f]) pmax[c][f] = rr;
-        if (rr < pmin[c][f]) pmin[c][f] = rr;
-        pawnSqs[c].push(sq);
-      } else if (t === BISHOP) { if (c) bB++; else wB++; }
-      else if (t === ROOK) rooks.push(p, sq);
+    // Pass 1: material + piece-square values, and gather pawns and rooks.
+    for (const sq of SQUARES) {
+      const piece = b[sq];
+      if (!piece) continue;
+      const i = piece * 128 + sq;
+      mg += MG_TABLE[i]; eg += EG_TABLE[i];
+      const type = typeOf(piece), s = sideIndex(colourOf(piece));
+      phase += PHASE_WEIGHT[type];
+      if (type === PAWN) {
+        const f = (sq & 7) + 1, relRank = s ? 7 - (sq >> 4) : (sq >> 4);
+        pawnCount[s][f]++;
+        if (relRank < pawnMinRank[s][f]) pawnMinRank[s][f] = relRank;
+        pawnSquares[s].push(sq);
+      } else if (type === BISHOP) {
+        if (s) blackBishops++; else whiteBishops++;
+      } else if (type === ROOK) {
+        rookSquares.push(piece, sq);
+      }
     }
 
-    // Pawn structure
-    for (let c = 0; c < 2; c++) {
-      const sign = c ? -1 : 1, o = c ^ 1;
-      for (const sq of pawnSqs[c]) {
-        const f = (sq & 7) + 1, rr = c ? 7 - (sq >> 4) : (sq >> 4);
-        if (!pf[c][f - 1] && !pf[c][f + 1]) { mg -= sign * 12; eg -= sign * 15; }   // isolated
-        // passed: no enemy pawn ahead on this or adjacent files
-        // (enemy relative rank r' blocks us if 7 - r' > rr)
+    // Pass 2: pawn structure.
+    for (let s = 0; s < 2; s++) {
+      const sign = s ? -1 : 1, enemy = s ^ 1;
+      const ours = pawnCount[s], theirs = pawnCount[enemy];
+      for (const sq of pawnSquares[s]) {
+        const f = (sq & 7) + 1, relRank = s ? 7 - (sq >> 4) : (sq >> 4);
+        if (!ours[f - 1] && !ours[f + 1]) {
+          mg -= sign * ISOLATED_PAWN[0]; eg -= sign * ISOLATED_PAWN[1];
+        }
+        // Passed: no enemy pawn ahead of us on this or a neighbouring file.
+        // An enemy pawn at its relative rank r is at our relative rank 7 - r,
+        // so their least advanced pawn on a file is the one closest to us.
         let passed = true;
         for (let df = -1; df <= 1 && passed; df++) {
-          if (pf[o][f + df] && 7 - pmin[o][f + df] > rr) passed = false;
+          if (theirs[f + df] && 7 - pawnMinRank[enemy][f + df] > relRank) passed = false;
         }
-        if (passed) { mg += sign * (PASSED[rr] >> 1); eg += sign * PASSED[rr]; }
+        if (passed) { mg += sign * (PASSED_PAWN[relRank] >> 1); eg += sign * PASSED_PAWN[relRank]; }
       }
-      for (let f = 1; f <= 8; f++) if (pf[c][f] > 1) { mg -= sign * 10 * (pf[c][f] - 1); eg -= sign * 20 * (pf[c][f] - 1); }
+      for (let f = 1; f <= 8; f++) {
+        if (ours[f] > 1) {
+          mg -= sign * DOUBLED_PAWN[0] * (ours[f] - 1);
+          eg -= sign * DOUBLED_PAWN[1] * (ours[f] - 1);
+        }
+      }
     }
-    // Rooks on open / half-open files
-    for (let k = 0; k < rooks.length; k += 2) {
-      const c = rooks[k] >> 3, f = (rooks[k + 1] & 7) + 1, sign = c ? -1 : 1;
-      if (!pf[c][f]) { const v = pf[c ^ 1][f] ? 10 : 20; mg += sign * v; eg += sign * (v >> 1); }
-    }
-    if (wB >= 2) { mg += 30; eg += 40; }
-    if (bB >= 2) { mg -= 30; eg -= 40; }
 
-    if (phase > 24) phase = 24;
-    let score = ((mg * phase + eg * (24 - phase)) / 24) | 0;
+    // Rooks on open and half-open files.
+    for (let k = 0; k < rookSquares.length; k += 2) {
+      const s = sideIndex(colourOf(rookSquares[k])), f = (rookSquares[k + 1] & 7) + 1;
+      const sign = s ? -1 : 1;
+      if (!pawnCount[s][f]) {
+        const bonus = pawnCount[s ^ 1][f] ? ROOK_HALF_OPEN_FILE : ROOK_OPEN_FILE;
+        mg += sign * bonus; eg += sign * (bonus >> 1);
+      }
+    }
+
+    if (whiteBishops >= 2) { mg += BISHOP_PAIR[0]; eg += BISHOP_PAIR[1]; }
+    if (blackBishops >= 2) { mg -= BISHOP_PAIR[0]; eg -= BISHOP_PAIR[1]; }
+
+    // Blend middlegame and endgame scores by phase, then switch to the side
+    // to move's point of view.
+    if (phase > PHASE_MAX) phase = PHASE_MAX;
+    let score = ((mg * phase + eg * (PHASE_MAX - phase)) / PHASE_MAX) | 0;
     if (pos.turn !== WHITE) score = -score;
-    score += 10; // tempo
+    score += TEMPO;
 
-    if (noise) {
-      let x = pos.lo ^ noiseSeed;
-      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-      x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
-      x ^= x >>> 16;
-      score += ((x >>> 0) % (2 * noise + 1)) - noise;
-    }
+    if (noise) score += evalNoise(pos);
     return score;
   }
 
-  // -------------------------------------------------------------- search --
-  const TT_BITS = 20, TT_SIZE = 1 << TT_BITS, TT_MASK = TT_SIZE - 1;
-  const ttKey = new Int32Array(TT_SIZE), ttMove = new Int32Array(TT_SIZE);
-  const ttScore = new Int16Array(TT_SIZE), ttDepth = new Int8Array(TT_SIZE);
-  const ttFlag = new Uint8Array(TT_SIZE);
-  const T_EXACT = 1, T_LOWER = 2, T_UPPER = 3;
+  /**
+   * Pseudo-random offset in [-noise, +noise] for the lower levels. It is a
+   * hash of the position, not Math.random(), so a position gets the same
+   * offset every time it is reached within a search. That keeps the search
+   * consistent. `noiseSeed` changes per search so games still vary.
+   */
+  function evalNoise(pos) {
+    let x = pos.lo ^ noiseSeed;
+    x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+    x = Math.imul(x ^ (x >>> 16), 0x45d9f3b);
+    x ^= x >>> 16;
+    return ((x >>> 0) % (2 * noise + 1)) - noise;
+  }
 
+  // ===================================================================
+  // Transposition table
+  // ===================================================================
+  //
+  // One entry per slot, always replaced, stored as parallel typed arrays
+  // (no objects means no garbage). The slot is picked by the hash's low
+  // half; the high half is stored to confirm that an entry belongs to this
+  // position.
+
+  const TT_BITS = 20, TT_SIZE = 1 << TT_BITS, TT_MASK = TT_SIZE - 1;
+  const ttKey = new Int32Array(TT_SIZE);    // position hash, high half
+  const ttMove = new Int32Array(TT_SIZE);   // best move found (0 = none)
+  const ttScore = new Int16Array(TT_SIZE);  // score, mate scores relative to this node
+  const ttDepth = new Int8Array(TT_SIZE);   // depth the score was searched to
+  const ttFlag = new Uint8Array(TT_SIZE);   // bound type; 0 = empty slot
+
+  // Bound types: what the stored score means.
+  const T_EXACT = 1;  // the true score
+  const T_LOWER = 2;  // at least this (the search failed high)
+  const T_UPPER = 3;  // at most this (the search failed low)
+
+  /**
+   * Mate scores count plies from the root, but a TT entry can be reached at
+   * any ply. So they are stored relative to the node itself, and converted
+   * back when read.
+   */
+  const scoreToTT = (s, ply) => s > MATE_BOUND ? s + ply : s < -MATE_BOUND ? s - ply : s;
+  const scoreFromTT = (s, ply) => s > MATE_BOUND ? s - ply : s < -MATE_BOUND ? s + ply : s;
+
+  /** @returns {boolean} does slot `idx` hold an entry for `pos`? */
+  const ttHit = (idx, pos) => ttFlag[idx] !== 0 && ttKey[idx] === pos.hi;
+
+  function ttStore(idx, pos, move, depth, score, flag, ply) {
+    ttKey[idx] = pos.hi;
+    ttMove[idx] = move;
+    ttDepth[idx] = depth;
+    ttScore[idx] = scoreToTT(score, ply);
+    ttFlag[idx] = flag;
+  }
+
+  // ===================================================================
+  // Search state
+  // ===================================================================
+
+  /** Two killer moves per ply: quiet moves that recently caused a cutoff there. */
   const killers = new Int32Array(MAX_PLY * 2);
+  /** History heuristic, [piece * 128 + to]: how often a quiet move cut off, weighted by depth. */
   const history = new Int32Array(16 * 128);
+  const HISTORY_MAX = 1 << 22;  // halve every entry when one passes this
+
+  /*
+   * Principal variation, triangular table: pvTable[ply][ply..pvLen[ply]-1]
+   * is the best line found from that ply.
+   */
   const pvTable = Array.from({ length: MAX_PLY + 1 }, () => new Int32Array(MAX_PLY + 1));
   const pvLen = new Int32Array(MAX_PLY + 1);
+
+  // Move lists and their ordering scores, one pair per ply, reused.
   const moveLists = Array.from({ length: MAX_PLY + 1 }, () => []);
   const scoreLists = Array.from({ length: MAX_PLY + 1 }, () => new Int32Array(256));
 
-  let nodes = 0, stopped = false, deadline = 0;
-  let emitLines = false, searchId = 0, rootDepth = 0;
-  const seenLines = new Set();
-  const LINE_MAX = 8;
+  let nodes = 0;          // nodes visited this search
+  let stopped = false;    // set when time runs out; every level then unwinds
+  let deadline = 0;       // Date.now() value at which to stop
 
-  function isLegal(pos, m) {
-    if (!pos.gen([], false).includes(m)) return false;
-    const us = pos.turn;
-    pos.make(m);
-    const ok = !pos.attacked(pos.kings[us >> 3], us ^ 8);
-    pos.unmake();
-    return ok;
+  // 'line' message streaming.
+  const LINE_MAX_PLIES = 8;
+  let emitLines = false;
+  let searchId = 0;
+  let rootDepth = 0;
+  const seenLines = new Set();
+
+  function checkTime() {
+    if (Date.now() >= deadline) stopped = true;
   }
 
-  /** Root move `m` has just been searched: report it plus its expected continuation. */
+  /** Call once per node: counts it, and checks the clock every so often. */
+  function countNode() {
+    if ((++nodes & NODE_CHECK_MASK) === 0) checkTime();
+  }
+
+  /**
+   * Does the side to move have anything besides king and pawns? Null-move
+   * pruning is unsafe without (zugzwang is common in pawn endings).
+   */
+  function hasNonPawnMaterial(pos) {
+    const b = pos.board, us = pos.turn;
+    for (const sq of SQUARES) {
+      const piece = b[sq];
+      if (piece && colourOf(piece) === us) {
+        const type = typeOf(piece);
+        if (type !== PAWN && type !== KING) return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Root move `m` has just been searched: post it with its expected
+   * continuation, which is followed through the TT's best moves.
+   */
   function emitRootLine(pos, m) {
     const ucis = [pos.uci(m)];
     pos.make(m);
     let made = 1;
-    while (ucis.length < LINE_MAX && !pos.repetitions(true)) {
+    while (ucis.length < LINE_MAX_PLIES && !pos.repetitions(true)) {
       const idx = pos.lo & TT_MASK;
-      if (!ttFlag[idx] || ttKey[idx] !== pos.hi) break;
-      const tm = ttMove[idx];
-      if (!tm || !isLegal(pos, tm)) break;
-      ucis.push(pos.uci(tm));
-      pos.make(tm); made++;
+      if (!ttHit(idx, pos)) break;
+      const next = ttMove[idx];
+      // The slot could hold a different position with the same hash, so check the move.
+      if (!next || !pos.isLegal(next)) break;
+      ucis.push(pos.uci(next));
+      pos.make(next); made++;
     }
     while (made--) pos.unmake();
+
     const key = ucis.join(' ');
     if (seenLines.has(key)) return;
     seenLines.add(key);
     postMessage({ type: 'line', id: searchId, depth: rootDepth, moves: ucis });
   }
 
-  const toTT = (s, ply) => s > MATE - 200 ? s + ply : s < -MATE + 200 ? s - ply : s;
-  const fromTT = (s, ply) => s > MATE - 200 ? s - ply : s < -MATE + 200 ? s + ply : s;
+  // ===================================================================
+  // Move ordering
+  // ===================================================================
+  //
+  // Alpha-beta prunes most when the best move is searched first. Moves get
+  // a sort key and are then picked best-first, which is cheaper than a full
+  // sort because a cutoff often comes after only a few.
 
-  function checkTime() {
-    if (Date.now() >= deadline) stopped = true;
-  }
+  const ORDER_TT_MOVE = 1 << 30;      // best move stored for this position
+  const ORDER_CAPTURE = 1 << 24;      // + MVV-LVA: most valuable victim, least valuable attacker
+  const ORDER_KILLER_1 = (1 << 23) + 1;
+  const ORDER_KILLER_2 = 1 << 23;
+  // Other quiet moves use their history score, which stays below the killers.
 
-  function hasNonPawn(pos) {
-    const b = pos.board, us = pos.turn;
-    for (let sq = 0; sq < 128; sq++) {
-      if (sq & 0x88) { sq += 7; continue; }
-      const p = b[sq];
-      if (p && (p & 8) === us) { const t = p & 7; if (t !== PAWN && t !== KING) return true; }
-    }
-    return false;
-  }
-
-  function scoreMoves(pos, list, scores, ttm, ply) {
+  /** Fill `scores[i]` with the ordering key for `list[i]`. */
+  function scoreMoves(pos, list, scores, ttMoveHere, ply) {
     const b = pos.board;
-    const k1 = killers[ply * 2], k2 = killers[ply * 2 + 1];
+    const killer1 = killers[ply * 2], killer2 = killers[ply * 2 + 1];
     for (let i = 0; i < list.length; i++) {
       const m = list[i];
-      if (m === ttm) { scores[i] = 1 << 30; continue; }
-      const flags = m >>> 17;
+      if (m === ttMoveHere) { scores[i] = ORDER_TT_MOVE; continue; }
+      const flags = moveFlags(m);
       if (flags & (F_CAPTURE | F_PROMO)) {
-        const victim = (flags & F_CAPTURE) ? (b[(m >> 7) & 127] & 7 || PAWN) : 0;
-        const attacker = b[m & 127] & 7;
-        scores[i] = (1 << 24) + victim * 16 - attacker + ((flags & F_PROMO) ? ((m >> 14) & 7) * 64 : 0);
-      } else if (m === k1) scores[i] = (1 << 23) + 1;
-      else if (m === k2) scores[i] = 1 << 23;
-      else scores[i] = history[b[m & 127] * 128 + ((m >> 7) & 127)];
+        // An en passant target square is empty, so count the victim as a pawn.
+        const victim = (flags & F_CAPTURE) ? (typeOf(b[moveTo(m)]) || PAWN) : 0;
+        const attacker = typeOf(b[moveFrom(m)]);
+        const promoBonus = (flags & F_PROMO) ? movePromo(m) * 64 : 0;
+        scores[i] = ORDER_CAPTURE + victim * 16 - attacker + promoBonus;
+      } else if (m === killer1) scores[i] = ORDER_KILLER_1;
+      else if (m === killer2) scores[i] = ORDER_KILLER_2;
+      else scores[i] = history[b[moveFrom(m)] * 128 + moveTo(m)];
     }
   }
 
+  /**
+   * Selection-sort step: swap the highest-scoring move from `start` onwards
+   * into position `start` and return it. Ties keep generation order.
+   */
   function pickNext(list, scores, start) {
     let best = start;
     for (let j = start + 1; j < list.length; j++) if (scores[j] > scores[best]) best = j;
@@ -274,222 +467,321 @@ function EngineMain() {
     return list[start];
   }
 
+  /** Remember a quiet move that caused a beta cutoff (killers + history). */
+  function recordQuietCutoff(m, movedPiece, depth, ply) {
+    if (killers[ply * 2] !== m) {
+      killers[ply * 2 + 1] = killers[ply * 2];
+      killers[ply * 2] = m;
+    }
+    const h = movedPiece * 128 + moveTo(m);
+    history[h] += depth * depth;
+    if (history[h] > HISTORY_MAX) for (let j = 0; j < history.length; j++) history[j] >>= 1;
+  }
+
+  // ===================================================================
+  // Search
+  // ===================================================================
+
+  /** Copy child line `ply + 1` behind move `m` to make the PV at `ply`. */
+  function updatePv(ply, m) {
+    const row = pvTable[ply], child = pvTable[ply + 1];
+    row[ply] = m;
+    const childLen = pvLen[ply + 1];
+    for (let j = ply + 1; j < childLen; j++) row[j] = child[j];
+    pvLen[ply] = childLen > ply + 1 ? childLen : ply + 1;
+  }
+
+  /**
+   * Quiescence search: at the end of the main search, keep playing captures
+   * (and promotions) until the position is quiet. This avoids misjudging a
+   * position in the middle of an exchange (the "horizon effect").
+   *
+   * The side to move may also stop capturing ("stand pat") and take the
+   * static evaluation.
+   */
   function qsearch(pos, alpha, beta, ply) {
-    if ((++nodes & 2047) === 0) checkTime();
+    countNode();
     if (stopped) return 0;
     pvLen[ply] = ply;
-    const stand = evaluate(pos);
-    if (ply >= MAX_PLY) return stand;
-    if (stand >= beta) return stand;
-    if (stand > alpha) alpha = stand;
 
-    const list = moveLists[ply]; list.length = 0;
+    const standPat = evaluate(pos);
+    if (ply >= MAX_PLY) return standPat;
+    if (standPat >= beta) return standPat;
+    if (standPat > alpha) alpha = standPat;
+
+    const list = moveLists[ply];
+    list.length = 0;
     pos.gen(list, true);
     const scores = scoreLists[ply];
     scoreMoves(pos, list, scores, 0, ply);
-    const us = pos.turn, b = pos.board;
+    const b = pos.board;
 
     for (let i = 0; i < list.length; i++) {
       const m = pickNext(list, scores, i);
-      const flags = m >>> 17;
-      if (!(flags & F_PROMO)) {
-        const victim = b[(m >> 7) & 127] & 7 || PAWN;
-        if (stand + VAL[victim] + 200 < alpha) continue; // delta pruning
+      // Delta pruning: skip a capture that can't lift us to alpha even
+      // with a 200cp margin.
+      if (!(moveFlags(m) & F_PROMO)) {
+        const victim = typeOf(b[moveTo(m)]) || PAWN;
+        if (standPat + PIECE_VALUE[victim] + 200 < alpha) continue;
       }
       pos.make(m);
-      if (pos.attacked(pos.kings[us >> 3], us ^ 8)) { pos.unmake(); continue; }
-      const s = -qsearch(pos, -beta, -alpha, ply + 1);
+      if (pos.movedIntoCheck()) { pos.unmake(); continue; }
+      const score = -qsearch(pos, -beta, -alpha, ply + 1);
       pos.unmake();
       if (stopped) return 0;
-      if (s > alpha) {
-        alpha = s;
-        if (s >= beta) return s;
+      if (score > alpha) {
+        alpha = score;
+        if (score >= beta) return score;
         updatePv(ply, m);
       }
     }
     return alpha;
   }
 
-  function updatePv(ply, m) {
-    const row = pvTable[ply], next = pvTable[ply + 1];
-    row[ply] = m;
-    const n = pvLen[ply + 1];
-    for (let j = ply + 1; j < n; j++) row[j] = next[j];
-    pvLen[ply] = n > ply + 1 ? n : ply + 1;
-  }
-
+  /**
+   * Principal variation search (negamax alpha-beta).
+   *
+   * @param {Position} pos
+   * @param {number} depth  remaining depth in plies
+   * @param {number} alpha  score we already have (lower bound)
+   * @param {number} beta   score the opponent already has (upper bound)
+   * @param {number} ply    distance from the root
+   * @param {boolean} allowNull  whether null-move pruning may be tried here
+   *   (not twice in a row, and not at the root)
+   * @returns {number} score from the side to move's point of view. A
+   *   score <= alpha or >= beta is only a bound.
+   */
   function search(pos, depth, alpha, beta, ply, allowNull) {
-    if ((++nodes & 2047) === 0) checkTime();
+    countNode();
     if (stopped) return 0;
     pvLen[ply] = ply;
-    const isPV = beta - alpha > 1;
+    const isPV = beta - alpha > 1;  // full window: we need an exact score here
 
     if (ply > 0) {
+      // Draw by fifty-move rule or repetition. One repetition is enough:
+      // if it pays to repeat once, it pays to repeat again.
       if (pos.halfmove >= 100 || pos.repetitions(true)) return 0;
-      // mate-distance pruning
-      const ma = -MATE + ply, mb = MATE - ply - 1;
-      if (ma > alpha) alpha = ma;
-      if (mb < beta) beta = mb;
+
+      // Mate-distance pruning: no line from here can beat a mate already
+      // found nearer the root.
+      const matedHere = -MATE + ply, mateNext = MATE - ply - 1;
+      if (matedHere > alpha) alpha = matedHere;
+      if (mateNext < beta) beta = mateNext;
       if (alpha >= beta) return alpha;
     }
     if (ply >= MAX_PLY) return evaluate(pos);
 
+    // Check extension: don't let a check push the real outcome past the horizon.
     const inCheck = pos.inCheck();
     if (inCheck) depth++;
     if (depth <= 0) return qsearch(pos, alpha, beta, ply);
 
-    // Transposition table probe
+    // ---- Transposition table probe ----
     const idx = pos.lo & TT_MASK;
-    let ttm = 0;
-    if (ttFlag[idx] && ttKey[idx] === pos.hi) {
-      ttm = ttMove[idx];
+    let ttMoveHere = 0;
+    if (ttHit(idx, pos)) {
+      ttMoveHere = ttMove[idx];
+      // Off the PV, a deep enough entry can answer straight away.
       if (!isPV && ply > 0 && ttDepth[idx] >= depth) {
-        const s = fromTT(ttScore[idx], ply), f = ttFlag[idx];
-        if (f === T_EXACT || (f === T_LOWER && s >= beta) || (f === T_UPPER && s <= alpha)) return s;
+        const s = scoreFromTT(ttScore[idx], ply), flag = ttFlag[idx];
+        if (flag === T_EXACT || (flag === T_LOWER && s >= beta) || (flag === T_UPPER && s <= alpha)) return s;
       }
     }
 
-    // Null-move pruning
-    if (allowNull && !isPV && !inCheck && depth >= 3 && Math.abs(beta) < MATE - 200 &&
-        hasNonPawn(pos) && evaluate(pos) >= beta) {
+    // ---- Null-move pruning ----
+    // If we pass the turn and a reduced search still beats beta, a real
+    // move almost certainly would too, so cut off. Skipped in check, in
+    // pawn endings (zugzwang) and when mate scores are in play.
+    if (allowNull && !isPV && !inCheck && depth >= 3 && Math.abs(beta) < MATE_BOUND &&
+        hasNonPawnMaterial(pos) && evaluate(pos) >= beta) {
+      const reduction = 3 + (depth > 6 ? 1 : 0);
       pos.makeNull();
-      const s = -search(pos, depth - 3 - (depth > 6 ? 1 : 0), -beta, -beta + 1, ply + 1, false);
+      const s = -search(pos, depth - reduction, -beta, -beta + 1, ply + 1, false);
       pos.unmakeNull();
       if (stopped) return 0;
       if (s >= beta) return beta;
     }
 
-    const list = moveLists[ply]; list.length = 0;
+    // ---- Move loop ----
+    const list = moveLists[ply];
+    list.length = 0;
     pos.gen(list, false);
     const scores = scoreLists[ply];
-    scoreMoves(pos, list, scores, ttm, ply);
+    scoreMoves(pos, list, scores, ttMoveHere, ply);
 
-    const us = pos.turn, b = pos.board;
+    const b = pos.board;
     const origAlpha = alpha;
     let best = -INF, bestMove = 0, legal = 0;
 
     for (let i = 0; i < list.length; i++) {
       const m = pickNext(list, scores, i);
-      const quiet = !((m >>> 17) & (F_CAPTURE | F_PROMO));
-      const moverPiece = b[m & 127];
+      const quiet = !(moveFlags(m) & (F_CAPTURE | F_PROMO));
+      const movedPiece = b[moveFrom(m)];
       pos.make(m);
-      if (pos.attacked(pos.kings[us >> 3], us ^ 8)) { pos.unmake(); continue; }
+      if (pos.movedIntoCheck()) { pos.unmake(); continue; }
       legal++;
-      let s;
+
+      let score;
       if (legal === 1) {
-        s = -search(pos, depth - 1, -beta, -alpha, ply + 1, true);
+        // The first move (the expected best) gets a full-window search.
+        score = -search(pos, depth - 1, -beta, -alpha, ply + 1, true);
       } else {
-        let r = 0;
+        // Late move reductions: quiet moves late in the ordering are
+        // probably bad, so search them shallower first.
+        let reduction = 0;
         if (depth >= 3 && legal > 3 && quiet && !inCheck && !pos.inCheck() &&
             m !== killers[ply * 2] && m !== killers[ply * 2 + 1]) {
-          r = 1 + (legal > 8 && depth >= 5 ? 1 : 0) - (isPV ? 1 : 0);
-          if (r < 0) r = 0;
+          reduction = 1 + (legal > 8 && depth >= 5 ? 1 : 0) - (isPV ? 1 : 0);
+          if (reduction < 0) reduction = 0;
         }
-        s = -search(pos, depth - 1 - r, -alpha - 1, -alpha, ply + 1, true);
-        if (s > alpha && r > 0) s = -search(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true);
-        if (s > alpha && s < beta) s = -search(pos, depth - 1, -beta, -alpha, ply + 1, true);
+        // Null-window search just to prove the move is no better than alpha...
+        score = -search(pos, depth - 1 - reduction, -alpha - 1, -alpha, ply + 1, true);
+        // ...if a reduced search beats alpha, re-check at full depth...
+        if (score > alpha && reduction > 0) score = -search(pos, depth - 1, -alpha - 1, -alpha, ply + 1, true);
+        // ...and if it really does, get its exact score with the full window.
+        if (score > alpha && score < beta) score = -search(pos, depth - 1, -beta, -alpha, ply + 1, true);
       }
       pos.unmake();
       if (stopped) return 0;
       if (ply === 0 && emitLines) emitRootLine(pos, m);
 
-      if (s > best) {
-        best = s; bestMove = m;
-        if (s > alpha) {
-          alpha = s;
+      if (score > best) {
+        best = score;
+        bestMove = m;
+        if (score > alpha) {
+          alpha = score;
           updatePv(ply, m);
-          if (s >= beta) {
-            if (quiet) {
-              if (killers[ply * 2] !== m) { killers[ply * 2 + 1] = killers[ply * 2]; killers[ply * 2] = m; }
-              const h = moverPiece * 128 + ((m >> 7) & 127);
-              history[h] += depth * depth;
-              if (history[h] > 1 << 22) for (let j = 0; j < history.length; j++) history[j] >>= 1;
-            }
+          if (score >= beta) {  // beta cutoff: the opponent won't allow this line
+            if (quiet) recordQuietCutoff(m, movedPiece, depth, ply);
             break;
           }
         }
       }
     }
 
+    // No legal moves: checkmate (scored so nearer mates are preferred) or stalemate.
     if (!legal) return inCheck ? -MATE + ply : 0;
 
-    // Always-replace TT store
-    ttKey[idx] = pos.hi; ttMove[idx] = bestMove; ttDepth[idx] = depth;
-    ttScore[idx] = toTT(best, ply);
-    ttFlag[idx] = best >= beta ? T_LOWER : best > origAlpha ? T_EXACT : T_UPPER;
+    const flag = best >= beta ? T_LOWER : best > origAlpha ? T_EXACT : T_UPPER;
+    ttStore(idx, pos, bestMove, depth, best, flag, ply);
     return best;
   }
 
+  // ===================================================================
+  // Root: iterative deepening
+  // ===================================================================
+
+  /** Internal score -> protocol score ({cp} or {mate: moves}). */
   function reportScore(s) {
-    if (s > MATE - 200) return { mate: Math.ceil((MATE - s) / 2) };
-    if (s < -MATE + 200) return { mate: -Math.ceil((MATE + s) / 2) };
+    if (s > MATE_BOUND) return { mate: Math.ceil((MATE - s) / 2) };
+    if (s < -MATE_BOUND) return { mate: -Math.ceil((MATE + s) / 2) };
     return { cp: s };
   }
 
+  /** Reset per-search state from the 'go' options. */
+  function prepareSearch(opts, id, start) {
+    deadline = start + (opts.time || 60000);
+    nodes = 0;
+    stopped = false;
+    noise = opts.noise || 0;
+    noiseSeed = (Math.random() * 0x7fffffff) | 0;
+    emitLines = !!opts.lines;
+    searchId = id;
+    seenLines.clear();
+    killers.fill(0);
+    // Keep some history from the previous move, but let it fade.
+    for (let j = 0; j < history.length; j++) history[j] >>= 3;
+    // Noisy scores were made with a different seed, so they must not leak
+    // into later searches through the table.
+    if (noise) ttFlag.fill(0);
+  }
+
+  /** Walk the root PV, returning it in UCI and SAN. Leaves `pos` unchanged. */
+  function rootPv(pos) {
+    const pv = [], san = [];
+    for (let j = 0; j < pvLen[0]; j++) {
+      const m = pvTable[0][j];
+      san.push(pos.san(m));
+      pv.push(pos.uci(m));
+      pos.make(m);
+    }
+    for (let j = 0; j < pv.length; j++) pos.unmake();
+    return { pv, san };
+  }
+
+  /**
+   * Search depth 1, 2, 3... until the depth limit or time runs out. Each
+   * pass is quick because the previous one has filled the TT and history.
+   * A pass cut short by the clock is thrown away.
+   *
+   * @returns {{bestMove: number, bestScore: number}}
+   */
   function think(pos, opts, id) {
     const start = Date.now();
-    const maxDepth = Math.min(opts.depth || 64, MAX_PLY - 10);
     const timeMs = opts.time || 60000;
-    deadline = start + timeMs;
-    nodes = 0; stopped = false;
-    noise = opts.noise || 0;
-    emitLines = !!opts.lines; searchId = id; seenLines.clear();
-    noiseSeed = (Math.random() * 0x7fffffff) | 0;
-    killers.fill(0);
-    for (let j = 0; j < history.length; j++) history[j] >>= 3;
-    if (noise) ttFlag.fill(0); // noisy evals must not leak into later searches
+    const maxDepth = Math.min(opts.depth || 64, MAX_PLY - 10);
+    prepareSearch(opts, id, start);
 
     const legal = pos.legalMoves();
     let bestMove = legal[0] || 0, bestScore = 0;
 
     for (let depth = 1; depth <= maxDepth; depth++) {
       rootDepth = depth;
-      const s = search(pos, depth, -INF, INF, 0, false);
+      const score = search(pos, depth, -INF, INF, 0, false);
       if (stopped) break;
       if (pvLen[0] > 0) bestMove = pvTable[0][0];
-      bestScore = s;
+      bestScore = score;
 
-      const pv = [], san = [];
-      for (let j = 0; j < pvLen[0]; j++) {
-        const m = pvTable[0][j];
-        san.push(pos.san(m));
-        pv.push(pos.uci(m));
-        pos.make(m);
-      }
-      for (let j = 0; j < pv.length; j++) pos.unmake();
-
-      postMessage({ type: 'info', id, depth, score: reportScore(s), nodes,
+      const { pv, san } = rootPv(pos);
+      postMessage({ type: 'info', id, depth, score: reportScore(score), nodes,
                     time: Date.now() - start, pv, san });
 
-      if (legal.length === 1) break;
-      if (Math.abs(s) > MATE - 200 && MATE - Math.abs(s) <= depth) break;
-      if (Date.now() - start > timeMs * 0.45) break; // next depth would not finish
+      if (legal.length === 1) break;  // only move: no need to think
+      if (Math.abs(score) > MATE_BOUND && MATE - Math.abs(score) <= depth) break;  // mate found within the horizon
+      if (Date.now() - start > timeMs * 0.45) break;  // the next depth would not finish
     }
     return { bestMove, bestScore };
   }
 
+  // ===================================================================
+  // Worker entry point
+  // ===================================================================
+
   onmessage = (e) => {
     const msg = e.data;
     if (msg.cmd !== 'go') return;
+
+    // Rebuild the game so the search can see repetitions.
     const pos = new Position(msg.fen);
     for (const u of msg.moves || []) {
       const m = pos.moveFromUci(u);
       if (!m) break;
       pos.make(m);
     }
+
     const { bestMove, bestScore } = think(pos, msg.opts || {}, msg.id);
     postMessage({ type: 'bestmove', id: msg.id, move: bestMove ? pos.uci(bestMove) : null,
                   score: reportScore(bestScore) });
   };
 }
 
-/** Build the engine worker from source text so it also works from file://. */
+/**
+ * Start a new engine worker. The script is assembled from the two
+ * factories' source text into a Blob URL. A file URL would need
+ * `new Worker('js/engine.js')`, which browsers refuse on file:// pages.
+ *
+ * A search can't be interrupted by a message (it runs synchronously), so
+ * the page cancels one by terminating the worker and making a new one.
+ *
+ * @returns {Worker}
+ */
 function createEngineWorker() {
   const src = ChessCore.toString() + '\n' + EngineMain.toString() + '\nEngineMain();\n';
   const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
-  const w = new Worker(url);
+  const worker = new Worker(url);
   URL.revokeObjectURL(url);
-  return w;
+  return worker;
 }
 
+// Node (tests) loads this file with require(); browsers ignore this line.
 if (typeof module !== 'undefined') module.exports = EngineMain;

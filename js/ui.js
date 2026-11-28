@@ -1,133 +1,297 @@
-/*
- * Board UI and game controller.
+/**
+ * @file Board UI and game controller.
+ *
+ * Owns the game state and everything on screen: the board and pieces,
+ * mouse/touch input, the promotion chooser, the side panel (moves,
+ * evaluation, controls), the FEN dialog and saving the game between visits.
+ *
+ * Talks to:
+ *   - core.js (`ChessCore`) for the rules,
+ *   - engine.js (`createEngineWorker`) for the computer's moves, and
+ *   - thinking.js (`ThinkingView`) to draw the engine's lines on the board.
+ *
+ * ## Flow of a turn
+ *   player move -> commitMove() -> afterPositionChange() -> maybeStartEngine()
+ *   engine messages -> queue -> pumpThinking() replays them at the chosen
+ *   speed -> 'bestmove' -> playEngineMove() -> commitMove() -> ...
+ *
+ * Everything is inside an IIFE so nothing leaks into the global scope,
+ * apart from the `window.chess` console helpers at the end.
  */
 (() => {
   'use strict';
 
   const C = ChessCore();
-  const { Position, WHITE, BLACK, START_FEN, F_CAPTURE } = C;
+  const { Position, WHITE, BLACK, KNIGHT, BISHOP, ROOK, QUEEN, START_FEN, F_CAPTURE,
+          PIECE_LETTERS, FILE_CHARS, WHITE_WINS, BLACK_WINS, DRAW,
+          SQUARES, colourOf, typeOf, opponent, sideIndex, fileOf, rankOf,
+          moveFrom, moveTo, movePromo, moveFlags } = C;
 
+  // ===================================================================
+  // Configuration
+  // ===================================================================
+
+  /**
+   * Difficulty levels, passed to the engine as `opts`. The lower levels
+   * search shallowly and add evaluation noise so they make human-looking
+   * mistakes; the higher ones are limited only by time (ms).
+   */
   const LEVELS = [
-    { name: '1 · Beginner',  opts: { depth: 1, noise: 220 } },
-    { name: '2 · Novice',    opts: { depth: 2, noise: 110 } },
-    { name: '3 · Casual',    opts: { depth: 3, noise: 50, time: 800 } },
-    { name: '4 · Club',      opts: { depth: 4, noise: 20, time: 1000 } },
-    { name: '5 · Strong',    opts: { depth: 6, time: 1500 } },
-    { name: '6 · Expert',    opts: { time: 2500 } },
-    { name: '7 · Master',    opts: { time: 5000 } },
-    { name: '8 · Maximum',   opts: { time: 10000 } },
+    { name: '1 · Beginner', opts: { depth: 1, noise: 220 } },
+    { name: '2 · Novice',   opts: { depth: 2, noise: 110 } },
+    { name: '3 · Casual',   opts: { depth: 3, noise: 50, time: 800 } },
+    { name: '4 · Club',     opts: { depth: 4, noise: 20, time: 1000 } },
+    { name: '5 · Strong',   opts: { depth: 6, time: 1500 } },
+    { name: '6 · Expert',   opts: { time: 2500 } },
+    { name: '7 · Master',   opts: { time: 5000 } },
+    { name: '8 · Maximum',  opts: { time: 10000 } },
   ];
-  const SPEEDS = [2, 4, 8, 15, 30, 60, 120, 240]; // lines replayed per second
-  const ANIM_MS = 260;        // keep in sync with --anim in CSS
-  const MIN_ENGINE_MS = 450;  // the computer never replies faster than this
+  const DEFAULT_LEVEL = 3;
+
+  /** Thinking replay speeds, in lines per second (the slider picks an index). */
+  const SPEEDS = [2, 4, 8, 15, 30, 60, 120, 240];
+  const DEFAULT_SPEED = 4;
+
+  const ANIM_MS = 260;          // piece slide time; keep in sync with --anim in style.css
+  const MIN_ENGINE_MS = 450;    // the computer never replies faster than this
+  const DRAG_THRESHOLD_PX = 4;  // pointer travel before a press becomes a drag
+  const RESULT_TOAST_MS = 4000; // how long the game-over banner stays up
+  /** Promotion chooser order, top to bottom. */
+  const PROMOTION_CHOICES = [QUEEN, ROOK, BISHOP, KNIGHT];
+
+  // ===================================================================
+  // Persistence (localStorage)
+  // ===================================================================
+
+  const STORAGE_KEYS = {
+    fen: 'chess.fen',              // start position of the current game
+    moves: 'chess.moves',          // JSON array of UCI moves since then
+    player: 'chess.player',        // the colour the human plays
+    level: 'chess.level',          // index into LEVELS
+    thinking: 'chess.thinking',    // '1' / '0': show the thinking lines
+    thinkSpeed: 'chess.thinkSpeed' // index into SPEEDS
+  };
+
+  /**
+   * localStorage wrapper that never throws. Storage can be disabled, full,
+   * or blocked on file:// pages, and none of that should break the game.
+   */
+  const store = {
+    get(key) {
+      try { return localStorage.getItem(key); } catch (_) { return null; }
+    },
+    set(key, value) {
+      try { localStorage.setItem(key, String(value)); } catch (_) { /* not saved; that's fine */ }
+    },
+  };
+
+  // ===================================================================
+  // DOM references
+  // ===================================================================
 
   const $ = id => document.getElementById(id);
-  const boardEl = $('board'), squaresEl = $('squares'), piecesEl = $('pieces');
-  const promoEl = $('promo'), resultEl = $('result');
-  const statusEl = $('status'), movesEl = $('moves'), movesWrap = $('moves-wrap');
-  const levelEl = $('level'), sideEl = $('side');
-  const evalVal = $('eval-val'), evalMeta = $('eval-meta'), pvEl = $('pv');
-
-  const state = {
-    startFen: START_FEN,
-    pos: new Position(),
-    history: [],              // { move, san, uci }
-    legal: [],
-    player: WHITE,
-    orientation: WHITE,
-    level: 3,
-    selected: -1,
-    over: null,
-    engineBusy: false,
-    engineStart: 0,
-    searchId: 0,
-    worker: null,
-    info: null,
-    promo: null,
+  const dom = {
+    board: $('board'),
+    squares: $('squares'),
+    pieces: $('pieces'),
+    overlay: $('overlay'),
+    promo: $('promo'),
+    result: $('result'),
+    status: $('status'),
+    moves: $('moves'),
+    movesWrap: $('moves-wrap'),
+    level: $('level'),
+    side: $('side'),
+    topBar: $('top-bar'),
+    bottomBar: $('bottom-bar'),
+    // evaluation panel
+    evalVal: $('eval-val'),
+    evalMeta: $('eval-meta'),
+    pv: $('pv'),
+    evalBar: $('eval-bar'),
+    evalFill: $('eval-fill'),
+    evalLabel: $('eval-label'),
+    // thinking controls
+    thinkingControls: document.querySelector('.thinking-controls'),
+    showThinking: $('show-thinking'),
+    thinkSpeed: $('think-speed'),
+    thinkSpeedLabel: $('think-speed-label'),
+    thinkCount: $('think-count'),
+    skip: $('skip'),
+    // FEN dialog
+    fenDialog: $('fen-dialog'),
+    fenForm: $('fen-form'),
+    fenInput: $('fen-input'),
+    fenMsg: $('fen-msg'),
+    fenSide: $('fen-side'),
+    fenLoad: $('fen-load'),
+    fenCopy: $('fen-copy'),
   };
-  let pieceEls = new Map();   // square -> <img>
-  const squareEls = new Map(); // square -> <div>
-  let drag = null;
 
-  // Thinking replay: engine messages are queued and replayed at the chosen
-  // speed; the computer's move is only played once the queue has drained.
+  // ===================================================================
+  // State
+  // ===================================================================
+
+  /**
+   * The game. `pos` always holds the current position, with every move in
+   * `history` made on it, so takebacks are just `pos.unmake()`.
+   */
+  const state = {
+    startFen: START_FEN,  // where this game began (the initial position, or a loaded FEN)
+    pos: new Position(),
+    /** @type {{move: number, san: string, uci: string}[]} */
+    history: [],
+    legal: [],            // legal moves in `pos`, cached
+    player: WHITE,        // the human's colour
+    orientation: WHITE,   // the colour at the bottom of the board
+    level: DEFAULT_LEVEL,
+    selected: -1,         // selected square, or -1
+    over: null,           // `pos.status()` result once the game has ended
+    engineBusy: false,    // a search is running or being replayed
+    engineStart: 0,       // performance.now() when it started
+    searchId: 0,          // increments per search; stale messages are ignored
+    /** @type {Worker | null} */
+    worker: null,
+    info: null,           // latest 'info' from the engine, plus side and ply
+    promo: null,          // {from, to} while the promotion chooser is open
+  };
+
+  /** Piece <img> elements by square. Replaced wholesale by syncPieces(). */
+  let pieceEls = new Map();
+  /** Square <div> elements by square. */
+  const squareEls = new Map();
+  /** Per-element timers that clear the `moving` class after a slide. */
+  const movingTimers = new WeakMap();
+  /** The drag in progress, or null. */
+  let drag = null;
+  /** Square highlighted as the drop target, or -1. */
+  let hoverSq = -1;
+  let resultTimer = 0;
+
+  /**
+   * Thinking replay. Engine messages are queued and replayed at the chosen
+   * speed. The computer's move is only played once the queue is empty.
+   */
   const think = {
     enabled: true,
-    speed: 4,
+    speed: DEFAULT_SPEED,  // index into SPEEDS
     queue: [],
-    timer: 0,
-    skipping: false,
-    view: new ThinkingView($('overlay'), sq => displayXY(sq)),
+    timer: 0,              // pending replay timeout
+    skipping: false,       // flush the rest of the queue instantly
+    view: new ThinkingView(dom.overlay, sq => displayXY(sq)),
   };
 
-  // --------------------------------------------------------- geometry ---
-  const pieceCode = p => (p & 8 ? 'b' : 'w') + ' PNBRQK'[p & 7];
-  const pieceSrc = code => `pieces/${code}.svg`;
+  /** Evaluation bar contents. */
+  const bar = { white: 0.5, text: '0.0', isResult: false };
 
+  // ===================================================================
+  // Small helpers
+  // ===================================================================
+
+  /** Piece -> image code used in /pieces, e.g. "wN", "bQ". */
+  const pieceCode = piece => (colourOf(piece) === BLACK ? 'b' : 'w') + PIECE_LETTERS[typeOf(piece)];
+  const pieceSrc = code => `pieces/${code}.svg`;
+  const colourName = colour => colour === WHITE ? 'White' : 'Black';
+
+  /** The side to move in the game's start position. */
+  function startSide() {
+    return state.startFen.split(' ')[1] === 'b' ? BLACK : WHITE;
+  }
+
+  /**
+   * Absolute ply of the start position, counted from the first move of a
+   * normal game. Comes from the FEN's move number and side to move. Used to
+   * number moves when a game starts from a loaded position.
+   */
+  function startPly() {
+    const fields = state.startFen.split(' ');
+    return ((parseInt(fields[5], 10) || 1) - 1) * 2 + (fields[1] === 'b' ? 1 : 0);
+  }
+
+  // ===================================================================
+  // Board geometry
+  // ===================================================================
+
+  /** 0x88 square -> on-screen [column, row], 0..7 from the top left. */
   function displayXY(sq) {
-    const f = sq & 7, r = sq >> 4;
+    const f = fileOf(sq), r = rankOf(sq);
     return state.orientation === WHITE ? [f, 7 - r] : [7 - f, r];
   }
+
+  /** On-screen [column, row] -> 0x88 square. */
   function sqFromXY(x, y) {
     return state.orientation === WHITE ? (7 - y) * 16 + x : y * 16 + (7 - x);
   }
+
+  /** CSS transform that puts a piece on `sq` (each piece is one square in size). */
   function transformFor(sq) {
     const [x, y] = displayXY(sq);
     return `translate(${x * 100}%, ${y * 100}%)`;
   }
-  function sqAtPoint(cx, cy) {
-    const r = boardEl.getBoundingClientRect();
-    const x = Math.floor((cx - r.left) / r.width * 8);
-    const y = Math.floor((cy - r.top) / r.height * 8);
+
+  /** Square under a viewport point, or -1 if it's off the board. */
+  function sqAtPoint(clientX, clientY) {
+    const rect = dom.board.getBoundingClientRect();
+    const x = Math.floor((clientX - rect.left) / rect.width * 8);
+    const y = Math.floor((clientY - rect.top) / rect.height * 8);
     if (x < 0 || x > 7 || y < 0 || y > 7) return -1;
     return sqFromXY(x, y);
   }
 
-  // ---------------------------------------------------------- squares ---
+  // ===================================================================
+  // Squares and highlights
+  // ===================================================================
+
+  /** (Re)create the 64 square elements for the current orientation. */
   function buildSquares() {
-    squaresEl.textContent = '';
+    dom.squares.textContent = '';
     squareEls.clear();
-    for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
-      const sq = r * 16 + f;
+    for (const sq of SQUARES) {
       const [x, y] = displayXY(sq);
-      const d = document.createElement('div');
-      d.className = 'sq' + ((r + f) % 2 === 0 ? ' dark' : '');
-      d.style.left = x * 12.5 + '%';
-      d.style.top = y * 12.5 + '%';
-      if (x === 0) d.append(coord('rank', r + 1));
-      if (y === 7) d.append(coord('file', 'abcdefgh'[f]));
-      squaresEl.append(d);
-      squareEls.set(sq, d);
+      const el = document.createElement('div');
+      el.className = 'sq' + ((rankOf(sq) + fileOf(sq)) % 2 === 0 ? ' dark' : '');
+      el.style.left = x * 12.5 + '%';
+      el.style.top = y * 12.5 + '%';
+      // Coordinates along the left and bottom edges.
+      if (x === 0) el.append(coordLabel('rank', rankOf(sq) + 1));
+      if (y === 7) el.append(coordLabel('file', FILE_CHARS[fileOf(sq)]));
+      dom.squares.append(el);
+      squareEls.set(sq, el);
     }
   }
-  function coord(cls, text) {
-    const s = document.createElement('span');
-    s.className = 'coord ' + cls;
-    s.textContent = text;
-    return s;
+
+  function coordLabel(cls, text) {
+    const span = document.createElement('span');
+    span.className = 'coord ' + cls;
+    span.textContent = text;
+    return span;
   }
 
+  /** Mark the last move, the selection and its targets, and a king in check. */
   function renderHighlights() {
-    for (const d of squareEls.values()) d.classList.remove('last', 'selected', 'target', 'capture', 'check');
+    for (const el of squareEls.values()) el.classList.remove('last', 'selected', 'target', 'capture', 'check');
+
     const last = state.history[state.history.length - 1];
     if (last) {
-      squareEls.get(last.move & 127).classList.add('last');
-      squareEls.get((last.move >> 7) & 127).classList.add('last');
+      squareEls.get(moveFrom(last.move)).classList.add('last');
+      squareEls.get(moveTo(last.move)).classList.add('last');
     }
     if (state.selected >= 0) {
       squareEls.get(state.selected).classList.add('selected');
       for (const m of state.legal) {
-        if ((m & 127) !== state.selected) continue;
-        const d = squareEls.get((m >> 7) & 127);
-        d.classList.add('target');
-        if ((m >>> 17) & F_CAPTURE) d.classList.add('capture');
+        if (moveFrom(m) !== state.selected) continue;
+        const el = squareEls.get(moveTo(m));
+        el.classList.add('target');
+        if (moveFlags(m) & F_CAPTURE) el.classList.add('capture');
       }
     }
-    if (state.pos.inCheck()) squareEls.get(state.pos.kings[state.pos.turn >> 3]).classList.add('check');
-    boardEl.classList.toggle('can-move', playerCanMove());
+    if (state.pos.inCheck()) {
+      squareEls.get(state.pos.kings[sideIndex(state.pos.turn)]).classList.add('check');
+    }
+    dom.board.classList.toggle('can-move', playerCanMove());
   }
 
-  let hoverSq = -1;
+  /** Highlight the square a dragged piece is over (-1 for none). */
   function setHover(sq) {
     if (sq === hoverSq) return;
     if (hoverSq >= 0) squareEls.get(hoverSq).classList.remove('hover');
@@ -135,20 +299,24 @@
     if (sq >= 0) squareEls.get(sq).classList.add('hover');
   }
 
-  // ----------------------------------------------------------- pieces ---
+  // ===================================================================
+  // Pieces
+  // ===================================================================
+
+  /** Put a piece element on `sq`, sliding there if `animate`, or jumping. */
   function setPos(el, sq, animate) {
     el.classList.remove('dragging');
-    const t = transformFor(sq);
+    const transform = transformFor(sq);
     if (!animate) {
       el.classList.add('no-anim');
-      el.style.transform = t;
-      void el.offsetWidth; // commit the jump before re-enabling transitions
+      el.style.transform = transform;
+      void el.offsetWidth;  // force a reflow so the jump is applied before transitions return
       el.classList.remove('no-anim');
-    } else if (el.style.transform !== t) {
-      el.classList.add('moving');
-      el.style.transform = t;
-      clearTimeout(el._movingTimer);
-      el._movingTimer = setTimeout(() => el.classList.remove('moving'), ANIM_MS + 30);
+    } else if (el.style.transform !== transform) {
+      el.classList.add('moving');  // keeps it above other pieces while it slides
+      el.style.transform = transform;
+      clearTimeout(movingTimers.get(el));
+      movingTimers.set(el, setTimeout(() => el.classList.remove('moving'), ANIM_MS + 30));
     }
   }
 
@@ -157,19 +325,19 @@
     el.className = 'piece';
     el.src = pieceSrc(code);
     el.alt = '';
-    el.draggable = false;
+    el.draggable = false;  // we do our own dragging
     el.dataset.code = code;
     el.style.transform = transformFor(sq);
     if (fadeIn) el.classList.add('fading', 'no-anim');
-    piecesEl.append(el);
+    dom.pieces.append(el);
     if (fadeIn) {
-      void el.offsetWidth;
-      el.classList.remove('no-anim');
-      el.classList.remove('fading');
+      void el.offsetWidth;  // commit the faded state, then transition to visible
+      el.classList.remove('no-anim', 'fading');
     }
     return el;
   }
 
+  /** Remove a piece element. Animated: fade it out once the capturer has nearly arrived. */
   function removePiece(el, animate) {
     if (!animate) { el.remove(); return; }
     setTimeout(() => el.classList.add('fading'), ANIM_MS * 0.45);
@@ -177,59 +345,71 @@
   }
 
   /**
-   * Bring the piece elements in line with the board, moving existing
-   * elements where possible so every change animates. `hint` names the
-   * primary move ({from, to}) so the right element is the one that slides.
+   * Make the piece elements match `state.pos.board`.
+   *
+   * Elements are reused rather than rebuilt, so any change (a move, a
+   * takeback, a flip) animates. Matching goes in this order:
+   *   1. `hint` ({from, to}, the move just played): that element slides,
+   *      and anything on the target square is captured;
+   *   2. elements already on a square with the right piece stay;
+   *   3. every other square takes the nearest unused element of the same
+   *      piece, or a new element fades in;
+   *   4. leftover elements fade out.
+   * A promoted pawn arrives as its old self and swaps image as it lands.
    */
   function syncPieces(hint, animate = true) {
     const b = state.pos.board;
-    const old = new Map(pieceEls);
+    const unused = new Map(pieceEls);  // square -> element not yet placed
     const next = new Map();
-    const moved = [];
+    const placements = [];             // [element, square, code]
 
-    if (hint && old.has(hint.from) && b[hint.to]) {
-      const el = old.get(hint.from);
-      old.delete(hint.from);
-      const victim = old.get(hint.to);
-      if (victim) { old.delete(hint.to); removePiece(victim, animate); }
+    // 1. The move just played.
+    if (hint && unused.has(hint.from) && b[hint.to]) {
+      const el = unused.get(hint.from);
+      unused.delete(hint.from);
+      const victim = unused.get(hint.to);
+      if (victim) { unused.delete(hint.to); removePiece(victim, animate); }
       next.set(hint.to, el);
-      moved.push([el, hint.to, pieceCode(b[hint.to])]);
+      placements.push([el, hint.to, pieceCode(b[hint.to])]);
     }
 
+    // 2. Pieces that haven't moved.
     const needed = [];
-    for (let sq = 0; sq < 128; sq++) {
-      if (sq & 0x88) { sq += 7; continue; }
-      const p = b[sq];
-      if (!p || next.has(sq)) continue;
-      const code = pieceCode(p), el = old.get(sq);
+    for (const sq of SQUARES) {
+      const piece = b[sq];
+      if (!piece || next.has(sq)) continue;
+      const code = pieceCode(piece), el = unused.get(sq);
       if (el && el.dataset.code === code) {
-        next.set(sq, el); old.delete(sq);
-        moved.push([el, sq, code]);
+        next.set(sq, el);
+        unused.delete(sq);
+        placements.push([el, sq, code]);
       } else needed.push(sq);
     }
 
+    // 3. Fill the rest from the nearest matching spare element.
     for (const sq of needed) {
       const code = pieceCode(b[sq]);
-      let bestKey = -1, bestD = 1e9;
-      for (const [k, el] of old) {
+      let bestSq = -1, bestDist = Infinity;
+      for (const [from, el] of unused) {
         if (el.dataset.code !== code) continue;
-        const d = Math.abs((k & 7) - (sq & 7)) + Math.abs((k >> 4) - (sq >> 4));
-        if (d < bestD) { bestD = d; bestKey = k; }
+        const dist = Math.abs(fileOf(from) - fileOf(sq)) + Math.abs(rankOf(from) - rankOf(sq));
+        if (dist < bestDist) { bestDist = dist; bestSq = from; }
       }
-      if (bestKey >= 0) {
-        const el = old.get(bestKey);
-        old.delete(bestKey);
+      if (bestSq >= 0) {
+        const el = unused.get(bestSq);
+        unused.delete(bestSq);
         next.set(sq, el);
-        moved.push([el, sq, code]);
+        placements.push([el, sq, code]);
       } else {
         next.set(sq, createPiece(code, sq, animate));
       }
     }
 
-    for (const el of old.values()) removePiece(el, animate);
+    // 4. Anything left over has gone.
+    for (const el of unused.values()) removePiece(el, animate);
 
-    for (const [el, sq, code] of moved) {
-      if (el.dataset.code !== code) { // promotion: swap the image as it lands
+    for (const [el, sq, code] of placements) {
+      if (el.dataset.code !== code) {  // promotion: swap the image as it lands
         el.dataset.code = code;
         setTimeout(() => { el.src = pieceSrc(code); }, animate ? ANIM_MS * 0.7 : 0);
       }
@@ -238,7 +418,10 @@
     pieceEls = next;
   }
 
-  // ------------------------------------------------------------ input ---
+  // ===================================================================
+  // Pointer input (click-click or drag)
+  // ===================================================================
+
   function playerCanMove() {
     return !state.over && !state.engineBusy && !state.promo && state.pos.turn === state.player;
   }
@@ -249,137 +432,159 @@
   }
 
   function hasMovesFrom(sq) {
-    return state.legal.some(m => (m & 127) === sq);
+    return state.legal.some(m => moveFrom(m) === sq);
   }
 
-  boardEl.addEventListener('pointerdown', (e) => {
+  /** Press on one of our pieces: select it and get ready to drag. Elsewhere: try a move to that square. */
+  function onPointerDown(e) {
     if (e.button !== 0 || !playerCanMove()) return;
     const sq = sqAtPoint(e.clientX, e.clientY);
     if (sq < 0) return;
-    const p = state.pos.board[sq];
+    const piece = state.pos.board[sq];
 
-    if (p && (p & 8) === state.pos.turn) {
+    if (piece && colourOf(piece) === state.pos.turn) {
       e.preventDefault();
       const wasSelected = state.selected === sq;
       select(sq);
       if (!hasMovesFrom(sq)) return;
       drag = { sq, el: pieceEls.get(sq), x0: e.clientX, y0: e.clientY, moved: false, wasSelected, id: e.pointerId };
-      boardEl.setPointerCapture(e.pointerId);
+      dom.board.setPointerCapture(e.pointerId);
     } else if (state.selected >= 0) {
+      // Second click of a click-click move.
       if (!tryUserMove(state.selected, sq, false)) select(-1);
     }
-  });
+  }
 
-  boardEl.addEventListener('pointermove', (e) => {
+  /** Once the pointer has moved past the threshold, the piece follows it. */
+  function onPointerMove(e) {
     if (!drag || e.pointerId !== drag.id) return;
     if (!drag.moved) {
-      if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < 4) return;
+      if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) < DRAG_THRESHOLD_PX) return;
       drag.moved = true;
       drag.el.classList.add('dragging');
-      boardEl.classList.add('dragging');
+      dom.board.classList.add('dragging');
     }
-    const r = boardEl.getBoundingClientRect(), size = r.width / 8;
+    const rect = dom.board.getBoundingClientRect(), size = rect.width / 8;
     drag.el.style.transform =
-      `translate(${e.clientX - r.left - size / 2}px, ${e.clientY - r.top - size / 2}px) scale(1.08)`;
+      `translate(${e.clientX - rect.left - size / 2}px, ${e.clientY - rect.top - size / 2}px) scale(1.08)`;
     const over = sqAtPoint(e.clientX, e.clientY);
     setHover(over >= 0 && over !== drag.sq ? over : -1);
-  });
+  }
 
+  /** Drop the piece: play the move if legal, otherwise slide it back. */
   function endDrag(e, cancelled) {
     if (!drag || e.pointerId !== drag.id) return;
     const d = drag;
     drag = null;
-    boardEl.classList.remove('dragging');
+    dom.board.classList.remove('dragging');
     setHover(-1);
     if (!d.moved) {
-      if (d.wasSelected) select(-1); // second click on the same piece deselects
+      if (d.wasSelected) select(-1);  // a second click on the same piece deselects it
       return;
     }
     const to = cancelled ? -1 : sqAtPoint(e.clientX, e.clientY);
     if (to >= 0 && to !== d.sq && tryUserMove(d.sq, to, true)) return;
-    setPos(d.el, d.sq, true); // slide back home
+    setPos(d.el, d.sq, true);  // slide back home
     if (to !== d.sq) select(-1);
   }
-  boardEl.addEventListener('pointerup', e => endDrag(e, false));
-  boardEl.addEventListener('pointercancel', e => endDrag(e, true));
-  boardEl.addEventListener('contextmenu', e => e.preventDefault());
 
+  /**
+   * Play from -> to if it's legal. Several matches means a promotion, so
+   * the chooser opens.
+   * @param {boolean} dragged  the piece is already on the target square
+   * @returns {boolean} whether the input was accepted
+   */
   function tryUserMove(from, to, dragged) {
-    const cands = state.legal.filter(m => (m & 127) === from && ((m >> 7) & 127) === to);
-    if (!cands.length) return false;
-    if (cands.length > 1) { showPromotion(from, to, cands, dragged); return true; }
-    commitMove(cands[0], !dragged);
+    const candidates = state.legal.filter(m => moveFrom(m) === from && moveTo(m) === to);
+    if (!candidates.length) return false;
+    if (candidates.length > 1) { showPromotion(from, to, candidates, dragged); return true; }
+    commitMove(candidates[0], !dragged);
     return true;
   }
 
-  // -------------------------------------------------------- promotion ---
-  function showPromotion(from, to, cands, dragged) {
-    const el = pieceEls.get(from);
-    setPos(el, to, !dragged);
+  // ===================================================================
+  // Promotion chooser
+  // ===================================================================
+
+  /** The pawn moves to the promotion square and a column of choices opens from it. */
+  function showPromotion(from, to, candidates, dragged) {
+    setPos(pieceEls.get(from), to, !dragged);
     state.promo = { from, to };
     state.selected = -1;
     renderHighlights();
 
     const [x, y] = displayXY(to);
-    const dir = y === 0 ? 1 : -1;
+    const dir = y === 0 ? 1 : -1;  // grow down from the top edge, or up from the bottom
     const colour = state.pos.turn === WHITE ? 'w' : 'b';
-    promoEl.textContent = '';
-    [5, 4, 3, 2].forEach((pt, i) => { // Q R B N
-      const m = cands.find(c => ((c >> 14) & 7) === pt);
+    dom.promo.textContent = '';
+    PROMOTION_CHOICES.forEach((type, i) => {
+      const move = candidates.find(m => movePromo(m) === type);
       const btn = document.createElement('button');
       btn.style.left = x * 12.5 + '%';
       btn.style.top = (y + i * dir) * 12.5 + '%';
       const img = document.createElement('img');
-      img.src = pieceSrc(colour + ' PNBRQK'[pt]);
-      img.alt = ' PNBRQK'[pt];
+      img.src = pieceSrc(colour + PIECE_LETTERS[type]);
+      img.alt = PIECE_LETTERS[type];
       btn.append(img);
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         hidePromotion();
-        commitMove(m, true);
+        commitMove(move, true);
       });
-      promoEl.append(btn);
+      dom.promo.append(btn);
     });
-    promoEl.hidden = false;
+    dom.promo.hidden = false;
   }
+
   function hidePromotion() {
-    promoEl.hidden = true;
-    promoEl.textContent = '';
+    dom.promo.hidden = true;
+    dom.promo.textContent = '';
     state.promo = null;
   }
-  promoEl.addEventListener('pointerdown', (e) => e.stopPropagation());
-  promoEl.addEventListener('click', (e) => {
-    if (e.target !== promoEl) return;
-    hidePromotion();          // cancelled: pawn slides back
+
+  /** A click on the backdrop (not a button) cancels, and the pawn slides back. */
+  function onPromotionBackdropClick(e) {
+    if (e.target !== dom.promo) return;
+    hidePromotion();
     syncPieces(null, true);
     renderHighlights();
-  });
+  }
 
-  // ------------------------------------------------------------- game ---
+  // ===================================================================
+  // Game flow
+  // ===================================================================
+
+  /** Play a legal move (from either side) and update everything. */
   function commitMove(m, animate) {
     const pos = state.pos;
-    const san = pos.san(m, state.legal);
+    const san = pos.san(m, state.legal);  // SAN must be worked out before the move is made
     pos.make(m);
     state.history.push({ move: m, san, uci: pos.uci(m) });
     state.selected = -1;
-    afterPositionChange({ from: m & 127, to: (m >> 7) & 127 }, animate);
+    afterPositionChange({ from: moveFrom(m), to: moveTo(m) }, animate);
   }
 
+  /**
+   * Run after anything changes the position: work out the new legal moves
+   * and game status, redraw, save, and start the engine if it is its turn.
+   * @param {{from: number, to: number} | null} hint  the move just played, for syncPieces
+   */
   function afterPositionChange(hint, animate) {
     state.legal = state.pos.legalMoves();
-    const st = state.pos.status(state.legal);
-    state.over = st.over ? st : null;
+    const status = state.pos.status(state.legal);
+    state.over = status.over ? status : null;
     syncPieces(hint, animate);
     renderHighlights();
     renderMoves();
     updateStatus();
-    updateBars();
+    updatePlayerBars();
     saveGame();
     updateEvalBarForState();
     if (state.over) showResult(); else hideResult();
     maybeStartEngine();
   }
 
+  /** Start a new game from `fen`, or from the initial position. */
   function newGame(fen) {
     cancelEngine();
     hidePromotion();
@@ -392,50 +597,69 @@
     afterPositionChange(null, true);
   }
 
+  /** Take back to just before the player's latest move (and the computer's reply). */
   function takeBack() {
-    if (state.promo) { hidePromotion(); }
+    if (state.promo) hidePromotion();
     cancelEngine();
-    const h = state.history;
-    // undo back to (and including) the player's most recent move
-    let i = h.length - 1;
-    const firstColour = state.startFen.split(' ')[1] === 'b' ? BLACK : WHITE;
-    while (i >= 0 && (i % 2 === 0 ? firstColour : firstColour ^ 8) !== state.player) i--;
-    if (i < 0) { afterPositionChange(null, true); return; }
-    while (h.length > i) { state.pos.unmake(); h.pop(); }
+    const history = state.history;
+    // Find the player's latest move. Moves alternate colours from startSide().
+    const first = startSide();
+    let i = history.length - 1;
+    while (i >= 0 && (i % 2 === 0 ? first : opponent(first)) !== state.player) i--;
+    if (i < 0) { afterPositionChange(null, true); return; }  // nothing of ours to take back
+
+    while (history.length > i) { state.pos.unmake(); history.pop(); }
     state.selected = -1;
     state.info = null;
     renderInfo();
     afterPositionChange(null, true);
   }
 
+  /** Set which colour the human plays; the board turns so it is at the bottom. */
+  function applyPlayer(colour) {
+    state.player = colour;
+    state.orientation = colour;
+    store.set(STORAGE_KEYS.player, colour);
+    renderSideButtons();
+    buildSquares();
+  }
+
+  /** The White / Black buttons: switch sides mid-game. */
   function setPlayer(colour) {
     if (state.player === colour) return;
     cancelEngine();
-    state.player = colour;
-    state.orientation = colour;
-    localStorage.setItem('chess.player', colour);
-    for (const b of sideEl.children) b.classList.toggle('on', +b.dataset.side === colour);
-    buildSquares();
+    applyPlayer(colour);
     syncPieces(null, true);
     renderEvalBar();
     renderHighlights();
     updateStatus();
-    updateBars();
-    maybeStartEngine();
+    updatePlayerBars();
+    maybeStartEngine();  // it may now be the computer's turn
   }
 
+  /** Start a new game from a FEN, with the human playing `side`. */
+  function loadPosition(fen, side) {
+    cancelEngine();
+    applyPlayer(side);
+    newGame(fen);
+  }
+
+  /** Turn the board round (display only; who plays which colour doesn't change). */
   function flipBoard() {
-    state.orientation ^= 8;
+    state.orientation = opponent(state.orientation);
     buildSquares();
     syncPieces(null, true);
     think.view.redraw();
     renderEvalBar();
     renderHighlights();
-    updateBars();
+    updatePlayerBars();
     if (state.promo) { hidePromotion(); syncPieces(null, true); }
   }
 
-  // ----------------------------------------------------------- engine ---
+  // ===================================================================
+  // Engine
+  // ===================================================================
+
   function ensureWorker() {
     if (!state.worker) {
       state.worker = createEngineWorker();
@@ -444,11 +668,13 @@
     return state.worker;
   }
 
+  /** If it's the computer's turn, start a search. */
   function maybeStartEngine() {
     if (state.over || state.engineBusy || state.pos.turn === state.player) return;
     state.engineBusy = true;
     state.engineStart = performance.now();
     const id = ++state.searchId;
+    // Send the start position plus the moves so the engine can see repetitions.
     ensureWorker().postMessage({
       cmd: 'go', id, fen: state.startFen,
       moves: state.history.map(h => h.uci),
@@ -459,11 +685,16 @@
     renderHighlights();
   }
 
+  /**
+   * Abandon any search. Bumping `searchId` makes late messages stale. A
+   * running search can't be stopped by message (it is synchronous), so the
+   * worker is terminated and a fresh one is made next time.
+   */
   function cancelEngine() {
     state.searchId++;
     resetThinking();
     if (state.engineBusy && state.worker) {
-      state.worker.terminate(); // a synchronous search can't be interrupted by message
+      state.worker.terminate();
       state.worker = null;
     }
     state.engineBusy = false;
@@ -471,51 +702,65 @@
 
   function onEngineMessage(e) {
     const msg = e.data;
-    if (msg.id !== state.searchId) return;
+    if (msg.id !== state.searchId) return;  // from a cancelled search
     think.queue.push(msg);
     pumpThinking();
   }
 
-  /** Replay queued engine events; lines are paced by the speed setting. */
-  function pumpThinking() {
-    if (think.timer) return;
-    while (think.queue.length) {
-      const ev = think.queue.shift();
-      if (ev.type === 'info') {
-        state.info = { ...ev, side: state.pos.turn, ply: startPly() + state.history.length };
-        renderInfo();
-        if (think.enabled) think.view.setPv(ev.pv);
-      } else if (ev.type === 'line') {
-        if (!think.enabled) continue;
-        const instant = think.skipping;
-        const interval = 1000 / SPEEDS[think.speed];
-        think.view.addLine(ev.moves, instant ? 0 : Math.min(interval * 0.85, 900));
-        updateThinkCount();
-        if (!instant) {
-          think.timer = setTimeout(() => { think.timer = 0; pumpThinking(); }, interval);
-          return;
-        }
-      } else if (ev.type === 'bestmove') {
-        playEngineMove(ev);
-      }
-    }
-    updateSkip();
-  }
-
+  /**
+   * Play the engine's move, but never sooner than MIN_ENGINE_MS after the
+   * search started, so instant replies don't feel abrupt.
+   */
   function playEngineMove(msg) {
     const id = msg.id;
     const wait = Math.max(0, MIN_ENGINE_MS - (performance.now() - state.engineStart));
     setTimeout(() => {
-      if (id !== state.searchId) return;
+      if (id !== state.searchId) return;  // cancelled while we waited
       state.engineBusy = false;
       think.view.clear(true);
       updateThinkCount();
-      updateSkip();
+      updateSkipButton();
       const m = msg.move && state.pos.moveFromUci(msg.move, state.legal);
       if (m) commitMove(m, true); else updateStatus();
     }, wait);
   }
 
+  // ===================================================================
+  // Thinking replay
+  // ===================================================================
+
+  /**
+   * Work through queued engine messages. 'info' and 'bestmove' are handled
+   * at once. Each 'line' is drawn, then the replay waits one interval
+   * (1 / speed) before the next, unless we're skipping. So 'bestmove' is
+   * only reached once every line before it has been shown.
+   */
+  function pumpThinking() {
+    if (think.timer) return;  // a wait is in progress; it will call back
+    while (think.queue.length) {
+      const msg = think.queue.shift();
+      if (msg.type === 'info') {
+        state.info = { ...msg, side: state.pos.turn, ply: startPly() + state.history.length };
+        renderInfo();
+        if (think.enabled) think.view.setPv(msg.pv);
+      } else if (msg.type === 'line') {
+        if (!think.enabled) continue;
+        const instant = think.skipping;
+        const interval = 1000 / SPEEDS[think.speed];
+        think.view.addLine(msg.moves, instant ? 0 : Math.min(interval * 0.85, 900));
+        updateThinkCount();
+        if (!instant) {
+          think.timer = setTimeout(() => { think.timer = 0; pumpThinking(); }, interval);
+          return;
+        }
+      } else if (msg.type === 'bestmove') {
+        playEngineMove(msg);
+      }
+    }
+    updateSkipButton();
+  }
+
+  /** Clear the queue and the drawn lines (at the start or cancel of a search). */
   function resetThinking() {
     clearTimeout(think.timer);
     think.timer = 0;
@@ -523,9 +768,10 @@
     think.skipping = false;
     think.view.clear(false);
     updateThinkCount();
-    updateSkip();
+    updateSkipButton();
   }
 
+  /** Skip: show the rest of the lines at once and play the move as soon as it's ready. */
   function skipThinking() {
     if (!state.engineBusy) return;
     think.skipping = true;
@@ -534,67 +780,83 @@
     pumpThinking();
   }
 
-  function updateThinkCount() {
-    const n = think.view.count;
-    $('think-count').textContent = n ? n + (n === 1 ? ' line' : ' lines') : '';
-  }
-  function updateSkip() {
-    $('skip').disabled = !(state.engineBusy && think.enabled && !think.skipping);
-  }
   function setThinkingEnabled(on) {
     think.enabled = on;
-    $('show-thinking').checked = on;
-    document.querySelector('.thinking-controls').classList.toggle('thinking-off', !on);
-    localStorage.setItem('chess.thinking', on ? '1' : '0');
-    if (!on) { think.view.clear(true); skipThinking(); updateThinkCount(); }
-    updateSkip();
-  }
-  function setThinkSpeed(i) {
-    think.speed = i;
-    $('think-speed').value = i;
-    $('think-speed-label').textContent = SPEEDS[i] + ' / sec';
-    localStorage.setItem('chess.thinkSpeed', i);
+    dom.showThinking.checked = on;
+    dom.thinkingControls.classList.toggle('thinking-off', !on);
+    store.set(STORAGE_KEYS.thinking, on ? '1' : '0');
+    if (!on) {
+      think.view.clear(true);
+      skipThinking();  // don't keep the move waiting behind lines nobody sees
+      updateThinkCount();
+    }
+    updateSkipButton();
   }
 
-  // ------------------------------------------------------- side panel ---
-  /** Absolute ply of the start position (from its FEN move number and side to move). */
-  function startPly() {
-    const p = state.startFen.split(' ');
-    return ((parseInt(p[5], 10) || 1) - 1) * 2 + (p[1] === 'b' ? 1 : 0);
+  function setThinkSpeed(index) {
+    think.speed = index;
+    dom.thinkSpeed.value = index;
+    dom.thinkSpeedLabel.textContent = SPEEDS[index] + ' / sec';
+    store.set(STORAGE_KEYS.thinkSpeed, index);
   }
 
+  function updateThinkCount() {
+    const n = think.view.count;
+    dom.thinkCount.textContent = n ? n + (n === 1 ? ' line' : ' lines') : '';
+  }
+
+  function updateSkipButton() {
+    dom.skip.disabled = !(state.engineBusy && think.enabled && !think.skipping);
+  }
+
+  // ===================================================================
+  // Side panel: move list
+  // ===================================================================
+
+  /** Rebuild the move table, plus a result row once the game is over. */
   function renderMoves() {
-    movesEl.textContent = '';
-    const h = state.history, base = startPly();
-    for (let i = 0; i < h.length;) {
+    dom.moves.textContent = '';
+    const history = state.history, base = startPly();
+    for (let i = 0; i < history.length;) {
       const ply = base + i;
-      const tr = document.createElement('tr');
-      const n = document.createElement('td');
-      n.textContent = (ply >> 1) + 1 + '.';
-      tr.append(n);
-      // A game starting with Black to move opens with "N. … move".
-      const cells = ply % 2 ? [-2, i++] : [i++, i < h.length ? i++ : -1];
+      const row = document.createElement('tr');
+      const num = document.createElement('td');
+      num.textContent = (ply >> 1) + 1 + '.';
+      row.append(num);
+      // Cells hold history indexes: -1 = empty, -2 = "…" (a game starting
+      // with Black to move opens with "N. … move").
+      const cells = ply % 2 ? [-2, i++] : [i++, i < history.length ? i++ : -1];
       for (const j of cells) {
         const td = document.createElement('td');
         if (j === -2) { td.textContent = '…'; td.classList.add('ellipsis'); }
-        else if (j >= 0) td.textContent = h[j].san;
-        if (j === h.length - 1) td.classList.add('current');
-        tr.append(td);
+        else if (j >= 0) td.textContent = history[j].san;
+        if (j === history.length - 1) td.classList.add('current');
+        row.append(td);
       }
-      movesEl.append(tr);
+      dom.moves.append(row);
     }
     if (state.over) {
-      const tr = document.createElement('tr');
-      tr.className = 'result-row';
+      const row = document.createElement('tr');
+      row.className = 'result-row';
       const td = document.createElement('td');
       td.colSpan = 3;
       td.textContent = `${state.over.result} · ${state.over.reason}`;
-      tr.append(td);
-      movesEl.append(tr);
+      row.append(td);
+      dom.moves.append(row);
     }
-    movesWrap.scrollTop = movesWrap.scrollHeight;
+    dom.movesWrap.scrollTop = dom.movesWrap.scrollHeight;
   }
 
+  // ===================================================================
+  // Side panel: evaluation
+  // ===================================================================
+
+  /**
+   * Engine score -> text from White's point of view, e.g. "+0.35", "#3",
+   * "#-2".
+   * @param {{cp: number} | {mate: number}} score  side-to-move point of view
+   * @param {number} side  the side to move when it was given
+   */
   function formatScore(score, side) {
     if (!score) return '';
     const flip = side === WHITE ? 1 : -1;
@@ -602,15 +864,11 @@
       const m = score.mate * flip;
       return (m > 0 ? '#' : '#-') + Math.abs(m);
     }
-    const v = score.cp * flip / 100;
-    return (v > 0 ? '+' : '') + v.toFixed(2);
+    const pawns = score.cp * flip / 100;
+    return (pawns > 0 ? '+' : '') + pawns.toFixed(2);
   }
 
-  // ------------------------------------------------- evaluation bar ---
-  const evalBarEl = $('eval-bar'), evalFillEl = $('eval-fill'), evalLabelEl = $('eval-label');
-  const bar = { white: 0.5, text: '0.0', isResult: false };
-
-  /** Score (side-to-move POV) -> [White's share of the bar 0..1, label]. */
+  /** Score (side-to-move point of view) -> [White's share of the bar 0..1, label]. */
   function scoreToBar(score, side) {
     const flip = side === WHITE ? 1 : -1;
     if (score.mate !== undefined) {
@@ -618,9 +876,10 @@
       return [m > 0 ? 1 : 0, 'M' + Math.abs(m)];
     }
     const cp = score.cp * flip;
-    // Win-probability style curve: sensitive near equality, saturating when winning.
-    const w = 1 / (1 + Math.exp(-0.00368208 * cp));
-    return [Math.min(0.97, Math.max(0.03, w)), (Math.abs(cp) / 100).toFixed(1)];
+    // Win-probability curve: sensitive near equality, flattening out when
+    // one side is winning. Clamped so the losing side never disappears.
+    const share = 1 / (1 + Math.exp(-0.00368208 * cp));
+    return [Math.min(0.97, Math.max(0.03, share)), (Math.abs(cp) / 100).toFixed(1)];
   }
 
   function setEvalBar(white, text, isResult = false) {
@@ -630,231 +889,317 @@
 
   function renderEvalBar() {
     const flipped = state.orientation === BLACK;
-    evalBarEl.classList.toggle('flipped', flipped);
-    evalFillEl.style.height = (bar.white * 100).toFixed(1) + '%';
-    // Label sits at the end of whichever side is ahead.
+    dom.evalBar.classList.toggle('flipped', flipped);
+    dom.evalFill.style.height = (bar.white * 100).toFixed(1) + '%';
+    // The label sits at the end of whichever side is ahead.
     const whiteAhead = bar.white >= 0.5;
-    evalLabelEl.className = 'eval-label ' + (whiteAhead !== flipped ? 'near' : 'far') +
-                            (whiteAhead ? ' on-white' : ' on-black');
-    evalLabelEl.textContent = bar.text;
+    dom.evalLabel.className = 'eval-label ' + (whiteAhead !== flipped ? 'near' : 'far') +
+                              (whiteAhead ? ' on-white' : ' on-black');
+    dom.evalLabel.textContent = bar.text;
   }
 
+  /** Show the result on the bar when the game ends; reset it for a fresh game or after a result. */
   function updateEvalBarForState() {
     if (state.over) {
       const r = state.over.result;
-      setEvalBar(r === '1-0' ? 1 : r === '0-1' ? 0 : 0.5, r === '½-½' ? '½' : r, true);
+      setEvalBar(r === WHITE_WINS ? 1 : r === BLACK_WINS ? 0 : 0.5, r === DRAW ? '½' : r, true);
     } else if (bar.isResult || !state.history.length) {
       setEvalBar(0.5, '0.0');
     }
   }
 
+  /** Engine readout: score, search stats and the principal variation in move-numbered SAN. */
   function renderInfo() {
-    const i = state.info;
-    if (!i) { evalVal.textContent = '—'; evalMeta.textContent = ''; pvEl.textContent = ''; return; }
-    evalVal.textContent = formatScore(i.score, i.side);
-    setEvalBar(...scoreToBar(i.score, i.side));
-    const kn = i.nodes >= 1e6 ? (i.nodes / 1e6).toFixed(1) + 'M' : Math.round(i.nodes / 1000) + 'k';
-    evalMeta.textContent = `depth ${i.depth} · ${kn} nodes · ${(i.time / 1000).toFixed(1)}s`;
-    let ply = i.ply, out = [];
-    i.san.forEach((s, k) => {
+    const info = state.info;
+    if (!info) {
+      dom.evalVal.textContent = '—';
+      dom.evalMeta.textContent = '';
+      dom.pv.textContent = '';
+      return;
+    }
+    dom.evalVal.textContent = formatScore(info.score, info.side);
+    setEvalBar(...scoreToBar(info.score, info.side));
+
+    const nodes = info.nodes >= 1e6 ? (info.nodes / 1e6).toFixed(1) + 'M' : Math.round(info.nodes / 1000) + 'k';
+    dom.evalMeta.textContent = `depth ${info.depth} · ${nodes} nodes · ${(info.time / 1000).toFixed(1)}s`;
+
+    let ply = info.ply;
+    const parts = info.san.map((san, k) => {
       const num = (ply >> 1) + 1;
-      if (ply % 2 === 0) out.push(num + '. ' + s);
-      else out.push(k === 0 ? num + '… ' + s : s);
+      const text = ply % 2 === 0 ? `${num}. ${san}` : k === 0 ? `${num}… ${san}` : san;
       ply++;
+      return text;
     });
-    pvEl.textContent = out.join(' ');
-    pvEl.title = pvEl.textContent;
+    dom.pv.textContent = parts.join(' ');
+    dom.pv.title = dom.pv.textContent;  // full line on hover when it is truncated
   }
 
+  // ===================================================================
+  // Side panel: status, players, result
+  // ===================================================================
+
   function updateStatus() {
-    statusEl.classList.remove('thinking');
+    dom.status.classList.remove('thinking');
     if (state.over) {
       const { result, reason } = state.over;
-      if (result === '1-0' || result === '0-1') {
-        const winner = result === '1-0' ? WHITE : BLACK;
-        statusEl.textContent = `${reason[0].toUpperCase() + reason.slice(1)} — ${winner === state.player ? 'you win!' : 'computer wins'}`;
-      } else statusEl.textContent = `Draw by ${reason}`;
+      if (result === WHITE_WINS || result === BLACK_WINS) {
+        const winner = result === WHITE_WINS ? WHITE : BLACK;
+        const outcome = winner === state.player ? 'you win!' : 'computer wins';
+        dom.status.textContent = `${reason[0].toUpperCase() + reason.slice(1)} — ${outcome}`;
+      } else {
+        dom.status.textContent = `Draw by ${reason}`;
+      }
     } else if (state.engineBusy) {
-      statusEl.textContent = 'Computer is thinking';
-      statusEl.classList.add('thinking');
+      dom.status.textContent = 'Computer is thinking';
+      dom.status.classList.add('thinking');
     } else {
-      statusEl.textContent = state.pos.inCheck() ? 'Your move — check!' : 'Your move';
+      dom.status.textContent = state.pos.inCheck() ? 'Your move — check!' : 'Your move';
     }
   }
 
-  function updateBars() {
-    const set = (el, colour) => {
+  /** The name bars above and below the board; the side to move is highlighted. */
+  function updatePlayerBars() {
+    const fill = (el, colour) => {
       el.querySelector('.dot').className = 'dot ' + (colour === WHITE ? 'white' : 'black');
-      el.querySelector('.name').textContent = colour === state.player ? 'You' : `Computer (level ${state.level + 1})`;
+      el.querySelector('.name').textContent =
+        colour === state.player ? 'You' : `Computer (level ${state.level + 1})`;
       el.classList.toggle('active', !state.over && state.pos.turn === colour);
     };
-    set($('bottom-bar'), state.orientation);
-    set($('top-bar'), state.orientation ^ 8);
+    fill(dom.bottomBar, state.orientation);
+    fill(dom.topBar, opponent(state.orientation));
   }
 
-  let resultTimer = 0;
+  /** The White / Black side buttons: mark the human's colour. */
+  function renderSideButtons() {
+    for (const btn of dom.side.children) btn.classList.toggle('on', +btn.dataset.side === state.player);
+  }
+
+  /** Game-over banner over the board; it goes away by itself or on click. */
   function showResult() {
     const { result, reason } = state.over;
-    const decisive = result !== '½-½';
-    const text = decisive ? ((result === '1-0' ? WHITE : BLACK) === state.player ? 'You win' : 'Computer wins') : 'Draw';
-    resultEl.innerHTML = `<b>${text}</b>${result} · ${reason}`;
-    resultEl.hidden = false;
+    let headline = 'Draw';
+    if (result !== DRAW) {
+      const winner = result === WHITE_WINS ? WHITE : BLACK;
+      headline = winner === state.player ? 'You win' : 'Computer wins';
+    }
+    const strong = document.createElement('b');
+    strong.textContent = headline;
+    dom.result.replaceChildren(strong, `${result} · ${reason}`);
+    dom.result.hidden = false;
     clearTimeout(resultTimer);
-    resultTimer = setTimeout(hideResult, 4000);
+    resultTimer = setTimeout(hideResult, RESULT_TOAST_MS);
   }
-  function hideResult() { resultEl.hidden = true; }
 
-  // ------------------------------------------------------ persistence ---
+  function hideResult() {
+    dom.result.hidden = true;
+  }
+
+  // ===================================================================
+  // Saving and restoring
+  // ===================================================================
+
+  /** The game is saved as its start FEN plus the UCI moves since. */
   function saveGame() {
-    try {
-      localStorage.setItem('chess.fen', state.startFen);
-      localStorage.setItem('chess.moves', JSON.stringify(state.history.map(h => h.uci)));
-    } catch (_) {}
-  }
-  function loadGame() {
-    try {
-      const p = localStorage.getItem('chess.player');
-      if (p !== null) state.player = state.orientation = +p === BLACK ? BLACK : WHITE;
-      const l = localStorage.getItem('chess.level');
-      if (l !== null && LEVELS[+l]) state.level = +l;
-      const saved = C.validateFen(localStorage.getItem('chess.fen') || START_FEN);
-      state.startFen = saved.ok ? saved.fen : START_FEN;
-      state.pos = new Position(state.startFen);
-      const moves = JSON.parse(localStorage.getItem('chess.moves') || '[]');
-      for (const u of moves) {
-        const m = state.pos.moveFromUci(u);
-        if (!m) break;
-        const san = state.pos.san(m);
-        state.pos.make(m);
-        state.history.push({ move: m, san, uci: u });
-      }
-    } catch (_) { /* ignore corrupt storage */ }
+    store.set(STORAGE_KEYS.fen, state.startFen);
+    store.set(STORAGE_KEYS.moves, JSON.stringify(state.history.map(h => h.uci)));
   }
 
-  // ------------------------------------------------------------- init ---
-  LEVELS.forEach((l, i) => {
-    const o = document.createElement('option');
-    o.value = i; o.textContent = l.name;
-    levelEl.append(o);
-  });
-  levelEl.addEventListener('change', () => {
-    state.level = +levelEl.value;
-    localStorage.setItem('chess.level', state.level);
-    updateBars();
-  });
-  sideEl.addEventListener('click', (e) => {
-    const b = e.target.closest('button');
-    if (b) setPlayer(+b.dataset.side);
-  });
-  $('new-game').addEventListener('click', () => newGame());
-  $('undo').addEventListener('click', takeBack);
-  $('flip').addEventListener('click', flipBoard);
-  $('skip').addEventListener('click', skipThinking);
-  $('show-thinking').addEventListener('change', e => setThinkingEnabled(e.target.checked));
-  $('think-speed').addEventListener('input', e => setThinkSpeed(+e.target.value));
-  resultEl.addEventListener('click', hideResult);
+  /** Restore settings and the saved game. Bad data is ignored. */
+  function loadSaved() {
+    const player = store.get(STORAGE_KEYS.player);
+    if (player !== null) state.player = state.orientation = +player === BLACK ? BLACK : WHITE;
 
-  // ------------------------------------------------------- FEN import ---
-  const fenDialog = $('fen-dialog'), fenInput = $('fen-input'), fenMsg = $('fen-msg');
-  const fenSide = $('fen-side');
+    const level = store.get(STORAGE_KEYS.level);
+    if (level !== null && LEVELS[+level]) state.level = +level;
 
+    const saved = C.validateFen(store.get(STORAGE_KEYS.fen) || START_FEN);
+    state.startFen = saved.ok ? saved.fen : START_FEN;
+    state.pos = new Position(state.startFen);
+    let moves = [];
+    try { moves = JSON.parse(store.get(STORAGE_KEYS.moves) || '[]'); } catch (_) { /* corrupt: start fresh */ }
+    if (!Array.isArray(moves)) moves = [];
+    // Replay up to the first move that no longer makes sense.
+    for (const uci of moves) {
+      const m = state.pos.moveFromUci(uci);
+      if (!m) break;
+      const san = state.pos.san(m);
+      state.pos.make(m);
+      state.history.push({ move: m, san, uci });
+    }
+
+    const speed = store.get(STORAGE_KEYS.thinkSpeed);
+    setThinkSpeed(speed !== null && SPEEDS[+speed] ? +speed : DEFAULT_SPEED);
+    setThinkingEnabled(store.get(STORAGE_KEYS.thinking) !== '0');
+  }
+
+  // ===================================================================
+  // FEN dialog
+  // ===================================================================
+
+  /** Open the dialog showing `text`, or the current position's FEN. */
   function openFenDialog(text) {
-    fenInput.value = text !== undefined ? text : state.pos.fen();
+    dom.fenInput.value = text !== undefined ? text : state.pos.fen();
     validateFenInput();
-    if (!fenDialog.open) fenDialog.showModal();
-    fenInput.focus();
-    fenInput.select();
+    if (!dom.fenDialog.open) dom.fenDialog.showModal();
+    dom.fenInput.focus();
+    dom.fenInput.select();
   }
 
+  /** Validate the text box as the user types; show the result and any warnings. */
   function validateFenInput() {
-    const r = C.validateFen(fenInput.value);
-    fenMsg.textContent = '';
-    fenMsg.className = 'fen-msg ' + (r.ok ? 'ok' : 'error');
-    fenInput.classList.toggle('invalid', !r.ok);
-    $('fen-load').disabled = !r.ok;
-    if (!r.ok) { fenMsg.textContent = r.error; return r; }
-    const p = new Position(r.fen);
-    const st = p.status();
-    const who = r.turn === WHITE ? 'White' : 'Black';
-    fenMsg.textContent = st.over ? `Valid, but the game is already over (${st.reason}).`
-                                 : `Valid position, ${who} to move.`;
-    for (const w of r.warnings) {
-      const s = document.createElement('span');
-      s.className = 'warn';
-      s.textContent = '⚠ ' + w;
-      fenMsg.append(s);
+    const r = C.validateFen(dom.fenInput.value);
+    dom.fenMsg.textContent = '';
+    dom.fenMsg.className = 'fen-msg ' + (r.ok ? 'ok' : 'error');
+    dom.fenInput.classList.toggle('invalid', !r.ok);
+    dom.fenLoad.disabled = !r.ok;
+    if (!r.ok) { dom.fenMsg.textContent = r.error; return r; }
+
+    const status = new Position(r.fen).status();
+    dom.fenMsg.textContent = status.over
+      ? `Valid, but the game is already over (${status.reason}).`
+      : `Valid position, ${colourName(r.turn)} to move.`;
+    for (const warning of r.warnings) {
+      const span = document.createElement('span');
+      span.className = 'warn';
+      span.textContent = '⚠ ' + warning;
+      dom.fenMsg.append(span);
     }
     return r;
   }
 
-  function loadPosition(fen, side) {
-    cancelEngine();
-    state.player = side;
-    state.orientation = side;
-    localStorage.setItem('chess.player', side);
-    for (const b of sideEl.children) b.classList.toggle('on', +b.dataset.side === side);
-    buildSquares();
-    newGame(fen);
-  }
-
-  fenInput.addEventListener('input', validateFenInput);
-  fenInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('fen-form').requestSubmit(); }
-  });
-  $('fen-form').addEventListener('submit', (e) => {
+  function onFenSubmit(e) {
     e.preventDefault();
     const r = validateFenInput();
     if (!r.ok) return;
-    const side = fenSide.value === 'turn' ? r.turn : +fenSide.value;
-    fenDialog.close();
+    // "turn" means: play the side to move in the pasted position.
+    const side = dom.fenSide.value === 'turn' ? r.turn : +dom.fenSide.value;
+    dom.fenDialog.close();
     loadPosition(r.fen, side);
-  });
-  $('fen-open').addEventListener('click', () => openFenDialog());
-  $('fen-cancel').addEventListener('click', () => fenDialog.close());
-  $('fen-startpos').addEventListener('click', () => { fenInput.value = START_FEN; validateFenInput(); fenInput.focus(); });
-  $('fen-copy').addEventListener('click', async () => {
-    fenInput.select();
-    try { await navigator.clipboard.writeText(fenInput.value.trim()); }
-    catch (_) { document.execCommand('copy'); }
-    const btn = $('fen-copy');
-    btn.textContent = 'Copied ✓';
-    setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
-  });
-  fenDialog.addEventListener('click', (e) => { if (e.target === fenDialog) fenDialog.close(); }); // backdrop
+  }
 
-  // Pasting a FEN anywhere on the page opens the dialog with it.
-  document.addEventListener('paste', (e) => {
+  async function copyFen() {
+    dom.fenInput.select();
+    try {
+      await navigator.clipboard.writeText(dom.fenInput.value.trim());
+    } catch (_) {
+      document.execCommand('copy');  // older browsers, or no clipboard permission on file://
+    }
+    dom.fenCopy.textContent = 'Copied ✓';
+    setTimeout(() => { dom.fenCopy.textContent = 'Copy'; }, 1200);
+  }
+
+  // ===================================================================
+  // Keyboard and clipboard shortcuts
+  // ===================================================================
+
+  /** F flip · ← take back · Esc deselect · S skip thinking. */
+  function onKeyDown(e) {
+    if (dom.fenDialog.open || e.target.closest('select, input, textarea')) return;
+    const key = (e.key || '').toLowerCase();  // autofill can send keydown with no key
+    if (key === 'f') flipBoard();
+    else if (e.key === 'ArrowLeft') takeBack();
+    else if (e.key === 'Escape') select(-1);
+    else if (key === 's') skipThinking();
+  }
+
+  /** Pasting something FEN-like (seven slashes) anywhere opens the dialog with it. */
+  function onPaste(e) {
     if (e.target.closest('input, textarea, select')) return;
     const text = (e.clipboardData || window.clipboardData).getData('text').trim();
-    if ((text.match(/\//g) || []).length === 7) { e.preventDefault(); openFenDialog(text); }
-  });
-
-  document.addEventListener('keydown', (e) => {
-    if (fenDialog.open || e.target.closest('select, input, textarea')) return;
-    if (e.key === 'f' || e.key === 'F') flipBoard();
-    else if (e.key === 'ArrowLeft') takeBack();
-    else if (e.key === 'Escape') { select(-1); }
-    else if (e.key === 's' || e.key === 'S') skipThinking();
-  });
-
-  // Warm the image cache so promotions/new pieces never flash.
-  for (const c of 'wb') for (const t of 'PNBRQK') new Image().src = pieceSrc(c + t);
-
-  loadGame();
-  {
-    const sp = localStorage.getItem('chess.thinkSpeed');
-    setThinkSpeed(sp !== null && SPEEDS[+sp] ? +sp : 4);
-    setThinkingEnabled(localStorage.getItem('chess.thinking') !== '0');
+    if ((text.match(/\//g) || []).length === 7) {
+      e.preventDefault();
+      openFenDialog(text);
+    }
   }
-  levelEl.value = state.level;
-  for (const b of sideEl.children) b.classList.toggle('on', +b.dataset.side === state.player);
-  buildSquares();
-  renderInfo();
-  afterPositionChange(null, false);
 
-  // Exposed for experimenting from the console (and for the thinking-lines work).
+  // ===================================================================
+  // Start-up
+  // ===================================================================
+
+  function populateLevels() {
+    LEVELS.forEach((level, i) => {
+      const option = document.createElement('option');
+      option.value = i;
+      option.textContent = level.name;
+      dom.level.append(option);
+    });
+  }
+
+  function bindEvents() {
+    // Board
+    dom.board.addEventListener('pointerdown', onPointerDown);
+    dom.board.addEventListener('pointermove', onPointerMove);
+    dom.board.addEventListener('pointerup', e => endDrag(e, false));
+    dom.board.addEventListener('pointercancel', e => endDrag(e, true));
+    dom.board.addEventListener('contextmenu', e => e.preventDefault());
+    dom.promo.addEventListener('pointerdown', e => e.stopPropagation());  // keep the board out of it
+    dom.promo.addEventListener('click', onPromotionBackdropClick);
+    dom.result.addEventListener('click', hideResult);
+
+    // Controls
+    dom.level.addEventListener('change', () => {
+      state.level = +dom.level.value;
+      store.set(STORAGE_KEYS.level, state.level);
+      updatePlayerBars();
+    });
+    dom.side.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (btn) setPlayer(+btn.dataset.side);
+    });
+    $('new-game').addEventListener('click', () => newGame());
+    $('undo').addEventListener('click', takeBack);
+    $('flip').addEventListener('click', flipBoard);
+    dom.skip.addEventListener('click', skipThinking);
+    dom.showThinking.addEventListener('change', e => setThinkingEnabled(e.target.checked));
+    dom.thinkSpeed.addEventListener('input', e => setThinkSpeed(+e.target.value));
+
+    // FEN dialog
+    $('fen-open').addEventListener('click', () => openFenDialog());
+    dom.fenInput.addEventListener('input', validateFenInput);
+    dom.fenInput.addEventListener('keydown', (e) => {
+      // Enter loads; Shift+Enter is left alone.
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); dom.fenForm.requestSubmit(); }
+    });
+    dom.fenForm.addEventListener('submit', onFenSubmit);
+    $('fen-cancel').addEventListener('click', () => dom.fenDialog.close());
+    $('fen-startpos').addEventListener('click', () => {
+      dom.fenInput.value = START_FEN;
+      validateFenInput();
+      dom.fenInput.focus();
+    });
+    dom.fenCopy.addEventListener('click', copyFen);
+    dom.fenDialog.addEventListener('click', (e) => {
+      if (e.target === dom.fenDialog) dom.fenDialog.close();  // click on the backdrop
+    });
+
+    // Page-wide
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('paste', onPaste);
+  }
+
+  /** Load every piece image up front so promotions and new pieces never flash. */
+  function preloadPieceImages() {
+    for (const colour of 'wb') for (const letter of PIECE_LETTERS.trim()) new Image().src = pieceSrc(colour + letter);
+  }
+
+  function init() {
+    populateLevels();
+    bindEvents();
+    preloadPieceImages();
+    loadSaved();
+    dom.level.value = state.level;
+    renderSideButtons();
+    buildSquares();
+    renderInfo();
+    afterPositionChange(null, false);
+  }
+
+  init();
+
+  // Console helpers, for experimenting: chess.state, chess.loadFen('<fen>').
   window.chess = {
     state, C, LEVELS, think,
+    /** Start a new game from `fen`. Throws if it's not valid. */
     loadFen(fen) {
       const r = C.validateFen(fen);
       if (!r.ok) throw new Error(r.error);

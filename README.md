@@ -3,6 +3,7 @@
 A browser chess game in plain JavaScript (no build step, no dependencies).
 
 **[▶ Play it in your browser](https://jonbeckett.github.io/chess/)**
+https://jonbeckett.github.io/chess/
 
 Open `index.html` directly in a browser, or serve the folder (`npx serve .`).
 
