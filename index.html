@@ -23,6 +23,7 @@
         <svg class="overlay" id="overlay" viewBox="0 0 8 8" preserveAspectRatio="none"></svg>
         <div class="promo" id="promo" hidden></div>
         <div class="result-banner" id="result" hidden></div>
+        <button class="review-tag" id="review-tag" hidden title="Back to the game (End)"></button>
       </div>
       </div>
       <div class="player-bar" id="bottom-bar"><span class="dot"></span><span class="name"></span></div>
@@ -48,7 +49,7 @@
         </div>
         <div class="buttons">
           <button id="new-game" class="primary" title="Start a new game">New</button>
-          <button id="undo" title="Take back your last move (←)">Back</button>
+          <button id="undo" title="Take back your last move (Backspace)">Back</button>
           <button id="flip" title="Flip board (F)">Flip</button>
           <button id="fen-open" title="Import or copy a position as FEN (or just paste one with Ctrl+V)">Fen</button>
           <button id="pgn-open" title="Import or export the whole game as PGN (or just paste one with Ctrl+V)">Pgn</button>
@@ -83,6 +84,12 @@
           <thead><tr><th>#</th><th>White</th><th>Black</th></tr></thead>
           <tbody id="moves"></tbody>
         </table>
+      </div>
+      <div class="move-nav" id="move-nav">
+        <button id="nav-first" title="Start position (Home)">«</button>
+        <button id="nav-prev" title="Previous move (←)">‹</button>
+        <button id="nav-next" title="Next move (→)">›</button>
+        <button id="nav-last" title="Back to the game (End)">»</button>
       </div>
     </aside>
   </main>

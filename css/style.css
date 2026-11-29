@@ -113,6 +113,22 @@ body {
 .piece.fading { opacity: 0; }
 
 .board.can-move { cursor: pointer; }
+
+/* Reviewing an earlier position: a gold frame, and a tag on the top edge
+   that returns to the live game. */
+:root { --gold: #d4a72c; }
+.board { transition: box-shadow .2s; }
+.board.reviewing { box-shadow: 0 0 0 5px var(--gold), 0 6px 24px rgba(0, 0, 0, .45); }
+.review-tag {
+  /* Above the board, in the row of the top player bar (whose name is on the left). */
+  position: absolute; left: 50%; bottom: calc(100% + 6px); z-index: 16;
+  transform: translateX(-50%);
+  background: var(--gold); color: #1e1c18;
+  border: 0; border-radius: 999px;
+  padding: 3px 14px; line-height: 16px; font-size: 13px; font-weight: 600; white-space: nowrap;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .4);
+}
+.review-tag:hover:not(:disabled) { background: #e8bd45; }
 .board.dragging, .board.dragging * { cursor: grabbing !important; }
 
 /* Promotion chooser */
@@ -212,6 +228,14 @@ button.primary:hover { background: #8cb65a; }
 .moves td:first-child { width: 44px; color: var(--muted); background: #ffffff06; text-align: right; }
 .moves tr:nth-child(even) td { background: #ffffff05; }
 .moves td.current { background: #57554f !important; color: #fff; font-weight: 600; border-radius: 3px; }
+.moves td[data-ply] { cursor: pointer; scroll-margin-top: 32px; }
+.moves td[data-ply]:hover:not(.current) { background: #ffffff14; }
+.move-nav { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+            padding: 8px 16px; border-top: 1px solid #ffffff10; }
+.move-nav button { padding: 4px 0; font-size: 18px; line-height: 1; }
+.move-nav.reviewing #nav-last { background: var(--accent); border-color: transparent; color: #fff; }
+/* While reviewing, the engine's lines belong to the live game, so hide them. */
+.board.reviewing .overlay { visibility: hidden; }
 .moves .result-row td { text-align: center; color: var(--muted); padding: 10px; font-weight: 600; }
 
 @media (max-width: 820px) {

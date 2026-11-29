@@ -32,6 +32,10 @@ The evaluation bar beside the board follows the same replay. It maps centipawns 
 
 The engine always searches at full speed. The UI queues its messages and replays them at the chosen speed (2–240 lines/sec). The computer's move is held until the replay finishes, and **Skip** (or `S`) flushes it.
 
+## Reviewing the game
+
+Click any move in the move list to see the board as it was after that move. Step through the game with **‹ ›** under the list or the ← → keys, and jump to the start or the latest position with **« »** or Home / End. Clicking the latest move also takes you back to the live game. While you're reviewing, the board has a gold frame, and a tag above it shows which move you're viewing; clicking the tag takes you back to the live game. Also, you can't move on the board and the thinking lines are hidden. The game carries on underneath, so the computer can still reply. **Back** (or Backspace) takes back your last move.
+
 ## Positions (FEN)
 
 **FEN…** opens a dialog that shows the current position's FEN, with Copy. You can also paste a FEN there, or just press Ctrl+V anywhere on the page. It's validated as you type by `validateFen` in `core.js`, which checks:

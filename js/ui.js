@@ -2,7 +2,8 @@
  * @file Board UI and game controller.
  *
  * Owns the game state and everything on screen: the board and pieces,
- * mouse/touch input, the promotion chooser, the side panel (moves,
+ * mouse/touch input, the promotion chooser, reviewing earlier positions
+ * from the move list, the side panel (moves,
  * evaluation, controls), the FEN and PGN dialogs and saving the game
  * between visits.
  *
@@ -100,9 +101,15 @@
     overlay: $('overlay'),
     promo: $('promo'),
     result: $('result'),
+    reviewTag: $('review-tag'),
     status: $('status'),
     moves: $('moves'),
     movesWrap: $('moves-wrap'),
+    moveNav: $('move-nav'),
+    navFirst: $('nav-first'),
+    navPrev: $('nav-prev'),
+    navNext: $('nav-next'),
+    navLast: $('nav-last'),
     level: $('level'),
     side: $('side'),
     topBar: $('top-bar'),
@@ -165,6 +172,8 @@
     worker: null,
     info: null,           // latest 'info' from the engine, plus side and ply
     promo: null,          // {from, to} while the promotion chooser is open
+    view: null,           // while reviewing: how many moves the shown position has; null = live game
+    viewPos: null,        // the position being reviewed (null when live)
   };
 
   /** Piece <img> elements by square. Replaced wholesale by syncPieces(). */
@@ -217,6 +226,19 @@
   function startPly() {
     const fields = state.startFen.split(' ');
     return ((parseInt(fields[5], 10) || 1) - 1) * 2 + (fields[1] === 'b' ? 1 : 0);
+  }
+
+  /** True while the board shows an earlier position from the move list. */
+  const reviewing = () => state.view !== null;
+  /** The position on the board: the reviewed one, or the live game. */
+  const shownPos = () => reviewing() ? state.viewPos : state.pos;
+  /** How many moves of `history` the board is showing. */
+  const shownPly = () => reviewing() ? state.view : state.history.length;
+
+  /** Move `i` of the history as text, e.g. "12. Nf3" or "12… Nf6". */
+  function moveLabel(i) {
+    const ply = startPly() + i, num = (ply >> 1) + 1;
+    return `${num}${ply % 2 ? '…' : '.'} ${state.history[i].san}`;
   }
 
   // ===================================================================
@@ -282,7 +304,7 @@
   function renderHighlights() {
     for (const el of squareEls.values()) el.classList.remove('last', 'selected', 'target', 'capture', 'check');
 
-    const last = state.history[state.history.length - 1];
+    const last = state.history[shownPly() - 1];
     if (last) {
       squareEls.get(moveFrom(last.move)).classList.add('last');
       squareEls.get(moveTo(last.move)).classList.add('last');
@@ -296,10 +318,17 @@
         if (moveFlags(m) & F_CAPTURE) el.classList.add('capture');
       }
     }
-    if (state.pos.inCheck()) {
-      squareEls.get(state.pos.kings[sideIndex(state.pos.turn)]).classList.add('check');
+    const pos = shownPos();
+    if (pos.inCheck()) {
+      squareEls.get(pos.kings[sideIndex(pos.turn)]).classList.add('check');
     }
     dom.board.classList.toggle('can-move', playerCanMove());
+    dom.board.classList.toggle('reviewing', reviewing());
+    dom.reviewTag.hidden = !reviewing();
+    if (reviewing()) {
+      const where = state.view === 0 ? 'start position' : moveLabel(state.view - 1);
+      dom.reviewTag.textContent = `Viewing ${where} · back to game ›`;
+    }
   }
 
   /** Highlight the square a dragged piece is over (-1 for none). */
@@ -356,7 +385,7 @@
   }
 
   /**
-   * Make the piece elements match `state.pos.board`.
+   * Make the piece elements match the board shown (see shownPos()).
    *
    * Elements are reused rather than rebuilt, so any change (a move, a
    * takeback, a flip) animates. Matching goes in this order:
@@ -369,7 +398,7 @@
    * A promoted pawn arrives as its old self and swaps image as it lands.
    */
   function syncPieces(hint, animate = true) {
-    const b = state.pos.board;
+    const b = shownPos().board;
     const unused = new Map(pieceEls);  // square -> element not yet placed
     const next = new Map();
     const placements = [];             // [element, square, code]
@@ -434,7 +463,7 @@
   // ===================================================================
 
   function playerCanMove() {
-    return !state.over && !state.engineBusy && !state.promo && state.pos.turn === state.player;
+    return !state.over && !state.engineBusy && !state.promo && !reviewing() && state.pos.turn === state.player;
   }
 
   function select(sq) {
@@ -575,6 +604,45 @@
     afterPositionChange({ from: moveFrom(m), to: moveTo(m) }, animate);
   }
 
+  // ===================================================================
+  // Reviewing earlier positions
+  // ===================================================================
+
+  /**
+   * Show the position after the first `ply` moves of the game (0 = the
+   * start position). Showing the latest move returns to the live game.
+   * While reviewing, the board can't be played on; the game itself carries
+   * on underneath (the computer can still reply).
+   */
+  function showPly(ply) {
+    const len = state.history.length;
+    ply = Math.max(0, Math.min(len, ply));
+    const prev = shownPly();
+    if (ply === prev) return;
+    if (state.promo) hidePromotion();
+    state.selected = -1;
+    if (ply === len) {
+      exitReview();
+    } else {
+      const pos = new Position(state.startFen);
+      for (let i = 0; i < ply; i++) pos.make(state.history[i].move);
+      state.view = ply;
+      state.viewPos = pos;
+    }
+    // One step forward slides the moving piece; anything else just matches up.
+    const step = ply === prev + 1 ? state.history[prev].move : 0;
+    syncPieces(step ? { from: moveFrom(step), to: moveTo(step) } : null, true);
+    renderHighlights();
+    renderMoves();
+    updateStatus();
+  }
+
+  /** Go back to showing the live game (no redraw). */
+  function exitReview() {
+    state.view = null;
+    state.viewPos = null;
+  }
+
   /**
    * Run after anything changes the position: work out the new legal moves
    * and game status, redraw, save, and start the engine if it is its turn.
@@ -584,7 +652,7 @@
     state.legal = state.pos.legalMoves();
     const status = state.pos.status(state.legal);
     state.over = status.over ? status : null;
-    syncPieces(hint, animate);
+    syncPieces(reviewing() ? null : hint, animate);  // a reviewed board stays put
     renderHighlights();
     renderMoves();
     updateStatus();
@@ -602,6 +670,7 @@
   function newGame(fen, moves = []) {
     cancelEngine();
     hidePromotion();
+    exitReview();
     state.startFen = typeof fen === 'string' ? fen : START_FEN;
     state.pos = new Position(state.startFen);
     state.history = [];
@@ -616,6 +685,7 @@
   function takeBack() {
     if (state.promo) hidePromotion();
     cancelEngine();
+    exitReview();
     const history = state.history;
     // Find the player's latest move. Moves alternate colours from startSide().
     const first = startSide();
@@ -842,10 +912,14 @@
   // Side panel: move list
   // ===================================================================
 
-  /** Rebuild the move table, plus a result row once the game is over. */
+  /**
+   * Rebuild the move table, plus a result row once the game is over. Each
+   * move cell carries `data-ply` (moves played up to and including it), so
+   * clicking it shows that position.
+   */
   function renderMoves() {
     dom.moves.textContent = '';
-    const history = state.history, base = startPly();
+    const history = state.history, base = startPly(), shown = shownPly();
     for (let i = 0; i < history.length;) {
       const ply = base + i;
       const row = document.createElement('tr');
@@ -858,8 +932,11 @@
       for (const j of cells) {
         const td = document.createElement('td');
         if (j === -2) { td.textContent = '…'; td.classList.add('ellipsis'); }
-        else if (j >= 0) td.textContent = history[j].san;
-        if (j === history.length - 1) td.classList.add('current');
+        else if (j >= 0) {
+          td.textContent = history[j].san;
+          td.dataset.ply = j + 1;
+          if (j === shown - 1) td.classList.add('current');
+        }
         row.append(td);
       }
       dom.moves.append(row);
@@ -873,7 +950,18 @@
       row.append(td);
       dom.moves.append(row);
     }
-    dom.movesWrap.scrollTop = dom.movesWrap.scrollHeight;
+    const current = dom.moves.querySelector('.current');
+    if (!reviewing()) dom.movesWrap.scrollTop = dom.movesWrap.scrollHeight;
+    else if (current) current.scrollIntoView({ block: 'nearest' });
+    dom.navFirst.disabled = dom.navPrev.disabled = shown === 0;
+    dom.navNext.disabled = dom.navLast.disabled = !reviewing();
+    dom.moveNav.classList.toggle('reviewing', reviewing());
+  }
+
+  /** A click on a move in the table shows the position after it. */
+  function onMovesClick(e) {
+    const td = e.target.closest('td[data-ply]');
+    if (td && !drag) showPly(+td.dataset.ply);
   }
 
   // ===================================================================
@@ -969,7 +1057,11 @@
 
   function updateStatus() {
     dom.status.classList.remove('thinking');
-    if (state.over) {
+    if (reviewing()) {
+      const where = state.view === 0 ? 'the start position' : moveLabel(state.view - 1);
+      const busy = state.engineBusy ? ' · computer thinking' : '';
+      dom.status.textContent = `Viewing ${where}${busy} — End to return`;
+    } else if (state.over) {
       const { result, reason } = state.over;
       if (result === WHITE_WINS || result === BLACK_WINS) {
         const winner = result === WHITE_WINS ? WHITE : BLACK;
@@ -1209,12 +1301,20 @@
   // Keyboard and clipboard shortcuts
   // ===================================================================
 
-  /** F flip · ← take back · Esc deselect · S skip thinking. */
+  /**
+   * F flip · ← → step through the game · Home / End first / latest
+   * position · Backspace take back · Esc deselect · S skip thinking.
+   */
   function onKeyDown(e) {
     if (dom.fenDialog.open || dom.pgnDialog.open || e.target.closest('select, input, textarea')) return;
+    if (e.ctrlKey || e.metaKey || e.altKey || drag) return;
     const key = (e.key || '').toLowerCase();  // autofill can send keydown with no key
-    if (key === 'f') flipBoard();
-    else if (e.key === 'ArrowLeft') takeBack();
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (step) { e.preventDefault(); showPly(shownPly() + step); }
+    else if (e.key === 'Home') { e.preventDefault(); showPly(0); }
+    else if (e.key === 'End') { e.preventDefault(); showPly(state.history.length); }
+    else if (e.key === 'Backspace') { e.preventDefault(); takeBack(); }
+    else if (key === 'f') flipBoard();
     else if (e.key === 'Escape') select(-1);
     else if (key === 's') skipThinking();
   }
@@ -1259,6 +1359,8 @@
     dom.promo.addEventListener('pointerdown', e => e.stopPropagation());  // keep the board out of it
     dom.promo.addEventListener('click', onPromotionBackdropClick);
     dom.result.addEventListener('click', hideResult);
+    dom.reviewTag.addEventListener('pointerdown', e => e.stopPropagation());  // keep the board out of it
+    dom.reviewTag.addEventListener('click', () => showPly(state.history.length));
 
     // Controls
     dom.level.addEventListener('change', () => {
@@ -1276,6 +1378,13 @@
     dom.skip.addEventListener('click', skipThinking);
     dom.showThinking.addEventListener('change', e => setThinkingEnabled(e.target.checked));
     dom.thinkSpeed.addEventListener('input', e => setThinkSpeed(+e.target.value));
+
+    // Move list and review
+    dom.moves.addEventListener('click', onMovesClick);
+    dom.navFirst.addEventListener('click', () => showPly(0));
+    dom.navPrev.addEventListener('click', () => showPly(shownPly() - 1));
+    dom.navNext.addEventListener('click', () => showPly(shownPly() + 1));
+    dom.navLast.addEventListener('click', () => showPly(state.history.length));
 
     // FEN dialog
     $('fen-open').addEventListener('click', () => openFenDialog());
