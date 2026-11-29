@@ -34,7 +34,11 @@ The engine always searches at full speed. The UI queues its messages and replays
 
 ## Reviewing the game
 
-Click any move in the move list to see the board as it was after that move. Step through the game with **‹ ›** under the list or the ← → keys, and jump to the start or the latest position with **« »** or Home / End. Clicking the latest move also takes you back to the live game. While you're reviewing, the board has a gold frame, and a tag above it shows which move you're viewing; clicking the tag takes you back to the live game. Also, you can't move on the board and the thinking lines are hidden. The game carries on underneath, so the computer can still reply. **Back** (or Backspace) takes back your last move.
+Click any move in the move list to see the board as it was after that move. Step through the game with **‹ ›** under the list or the ← → keys, and jump to the start or the latest position with **« »** or Home / End. Clicking the latest move also takes you back to the live game. While you're reviewing, the board has a gold frame, and a tag above it shows which move you're viewing; clicking the tag takes you back to the live game. Also, you can't move on the board, and the thinking lines, the Show thinking controls and the engine readout are hidden. The game carries on underneath, so the computer can still reply. **Back** (or Backspace) takes back your last move.
+
+## Evaluation graph
+
+The graph in the side panel shows the evaluation over the whole game. White's share is the light area, on the same win-probability scale as the evaluation bar, and it flips with the board in the same way. A second engine worker scores each position in turn (`ANALYSIS_OPTS` in `ui.js`, about 0.4 s each, with no noise), but only while the main engine is idle, so it never slows the computer down. Finished positions are scored directly: mate fills the graph completely, and a draw sits on the middle line. Turning off **Show thinking** hides the graph and the engine readout, and pauses the background analysis. Turning it back on catches up. Hover over the graph to read a score, and click or drag along it to view those positions, as in review mode.
 
 ## Positions (FEN)
 

@@ -3,7 +3,7 @@
  *
  * Owns the game state and everything on screen: the board and pieces,
  * mouse/touch input, the promotion chooser, reviewing earlier positions
- * from the move list, the side panel (moves,
+ * from the move list, the side panel (moves, evaluation graph,
  * evaluation, controls), the FEN and PGN dialogs and saving the game
  * between visits.
  *
@@ -60,6 +60,10 @@
   const MIN_ENGINE_MS = 450;    // the computer never replies faster than this
   const DRAG_THRESHOLD_PX = 4;  // pointer travel before a press becomes a drag
   const RESULT_TOAST_MS = 4000; // how long the game-over banner stays up
+  /** Background analysis for the evaluation graph: per position, no noise. */
+  const ANALYSIS_OPTS = { time: 400, depth: 14 };
+  /** The graph's viewBox (see index.html), and the fewest moves it spans. */
+  const GRAPH_W = 300, GRAPH_H = 60, GRAPH_MIN_PLIES = 20;
   /** Promotion chooser order, top to bottom. */
   const PROMOTION_CHOICES = [QUEEN, ROOK, BISHOP, KNIGHT];
 
@@ -96,6 +100,7 @@
   const $ = id => document.getElementById(id);
   const dom = {
     board: $('board'),
+    panel: document.querySelector('.panel'),
     squares: $('squares'),
     pieces: $('pieces'),
     overlay: $('overlay'),
@@ -118,6 +123,12 @@
     evalVal: $('eval-val'),
     evalMeta: $('eval-meta'),
     pv: $('pv'),
+    graph: $('graph'),
+    graphArea: $('graph-area'),
+    graphLine: $('graph-line'),
+    graphCursor: $('graph-cursor'),
+    graphHover: $('graph-hover'),
+    graphReadout: $('graph-readout'),
     evalBar: $('eval-bar'),
     evalFill: $('eval-fill'),
     evalLabel: $('eval-label'),
@@ -199,6 +210,22 @@
     timer: 0,              // pending replay timeout
     skipping: false,       // flush the rest of the queue instantly
     view: new ThinkingView(dom.overlay, sq => displayXY(sq)),
+  };
+
+  /**
+   * Evaluation graph. A second engine worker scores every position of the
+   * game, one at a time, while the main engine is idle (so it never slows
+   * the computer's play).
+   */
+  const graph = {
+    /** Per ply (0 = start position): {share, text} once scored, from White's point of view. */
+    evals: [],
+    /** @type {Worker | null} */
+    worker: null,
+    job: null,      // {id, ply, key, side}: the position being scored
+    jobId: 0,
+    hover: -1,      // ply under the pointer, or -1
+    pressed: false, // pointer held down on the graph (scrubbing)
   };
 
   /** Evaluation bar contents. */
@@ -324,6 +351,7 @@
     }
     dom.board.classList.toggle('can-move', playerCanMove());
     dom.board.classList.toggle('reviewing', reviewing());
+    dom.panel.classList.toggle('reviewing', reviewing());  // hides the live-only sections
     dom.reviewTag.hidden = !reviewing();
     if (reviewing()) {
       const where = state.view === 0 ? 'start position' : moveLabel(state.view - 1);
@@ -624,10 +652,8 @@
     if (ply === len) {
       exitReview();
     } else {
-      const pos = new Position(state.startFen);
-      for (let i = 0; i < ply; i++) pos.make(state.history[i].move);
       state.view = ply;
-      state.viewPos = pos;
+      state.viewPos = positionAt(ply);
     }
     // One step forward slides the moving piece; anything else just matches up.
     const step = ply === prev + 1 ? state.history[prev].move : 0;
@@ -635,6 +661,13 @@
     renderHighlights();
     renderMoves();
     updateStatus();
+  }
+
+  /** A fresh Position after the first `ply` moves of the game. */
+  function positionAt(ply) {
+    const pos = new Position(state.startFen);
+    for (let i = 0; i < ply; i++) pos.make(state.history[i].move);
+    return pos;
   }
 
   /** Go back to showing the live game (no redraw). */
@@ -661,6 +694,7 @@
     updateEvalBarForState();
     if (state.over) showResult(); else hideResult();
     maybeStartEngine();
+    pumpAnalysis();  // after the engine: analysis waits while it is busy
   }
 
   /**
@@ -674,6 +708,7 @@
     state.startFen = typeof fen === 'string' ? fen : START_FEN;
     state.pos = new Position(state.startFen);
     state.history = [];
+    graph.evals = [];
     replayMoves(moves);
     state.selected = -1;
     state.info = null;
@@ -694,6 +729,7 @@
     if (i < 0) { afterPositionChange(null, true); return; }  // nothing of ours to take back
 
     while (history.length > i) { state.pos.unmake(); history.pop(); }
+    graph.evals.length = Math.min(graph.evals.length, history.length + 1);
     state.selected = -1;
     state.info = null;
     renderInfo();
@@ -720,6 +756,7 @@
     updateStatus();
     updatePlayerBars();
     maybeStartEngine();  // it may now be the computer's turn
+    pumpAnalysis();
   }
 
   /** Start a new game from a FEN (plus any moves from a PGN), with the human playing `side`. */
@@ -750,6 +787,7 @@
     syncPieces(null, true);
     think.view.redraw();
     renderEvalBar();
+    renderGraph();
     renderHighlights();
     updatePlayerBars();
     if (state.promo) { hidePromotion(); syncPieces(null, true); }
@@ -883,11 +921,14 @@
     think.enabled = on;
     dom.showThinking.checked = on;
     dom.thinkingControls.classList.toggle('thinking-off', !on);
+    dom.panel.classList.toggle('thinking-off', !on);  // hides the engine readout and the graph
     store.set(STORAGE_KEYS.thinking, on ? '1' : '0');
     if (!on) {
       think.view.clear(true);
       skipThinking();  // don't keep the move waiting behind lines nobody sees
       updateThinkCount();
+    } else {
+      pumpAnalysis();  // catch the graph up on what was missed
     }
     updateSkipButton();
   }
@@ -956,6 +997,7 @@
     dom.navFirst.disabled = dom.navPrev.disabled = shown === 0;
     dom.navNext.disabled = dom.navLast.disabled = !reviewing();
     dom.moveNav.classList.toggle('reviewing', reviewing());
+    renderGraph();
   }
 
   /** A click on a move in the table shows the position after it. */
@@ -1049,6 +1091,138 @@
     });
     dom.pv.textContent = parts.join(' ');
     dom.pv.title = dom.pv.textContent;  // full line on hover when it is truncated
+  }
+
+  // ===================================================================
+  // Side panel: evaluation graph
+  // ===================================================================
+
+  function ensureAnalysisWorker() {
+    if (!graph.worker) {
+      graph.worker = createEngineWorker();
+      graph.worker.onmessage = onAnalysisMessage;
+    }
+    return graph.worker;
+  }
+
+  /** The game up to `ply`, as a string: tells whether a result still applies. */
+  function gameKey(ply) {
+    return state.startFen + '|' + state.history.slice(0, ply).map(h => h.uci).join(' ');
+  }
+
+  /**
+   * Score the first position that has no score yet. Finished positions
+   * (mate, draws) are scored on the spot; others go to the analysis
+   * worker. Does nothing while a job is running, the main engine is busy
+   * or the graph is hidden (Show thinking off); each result, position
+   * change and re-enabling calls back here.
+   */
+  function pumpAnalysis() {
+    if (graph.job || state.engineBusy || !think.enabled) return;
+    for (let ply = 0; ply <= state.history.length; ply++) {
+      if (graph.evals[ply]) continue;
+      const pos = positionAt(ply);
+      const status = pos.status();
+      if (status.over) {
+        const r = status.result;
+        graph.evals[ply] = r === DRAW ? { share: 0.5, text: '½' }
+                                      : { share: r === WHITE_WINS ? 1 : 0, text: r };
+        renderGraph();
+        continue;
+      }
+      const id = ++graph.jobId;
+      graph.job = { id, ply, key: gameKey(ply), side: pos.turn };
+      ensureAnalysisWorker().postMessage({
+        cmd: 'go', id, fen: state.startFen,
+        moves: state.history.slice(0, ply).map(h => h.uci),
+        opts: ANALYSIS_OPTS,
+      });
+      return;
+    }
+  }
+
+  /** Store a finished score, unless the game has changed since it was asked for. */
+  function onAnalysisMessage(e) {
+    const msg = e.data, job = graph.job;
+    if (msg.type !== 'bestmove' || !job || msg.id !== job.id) return;
+    graph.job = null;
+    if (msg.score && job.key === gameKey(job.ply)) {
+      const [share] = scoreToBar(msg.score, job.side);
+      graph.evals[job.ply] = { share, text: formatScore(msg.score, job.side) };
+      renderGraph();
+    }
+    pumpAnalysis();
+  }
+
+  /**
+   * Redraw the graph: White's share as a light area (from the bottom, or
+   * from the top when the board is flipped, like the evaluation bar), a
+   * cursor at the position on the board, and a hover line.
+   */
+  function renderGraph() {
+    const len = state.history.length, span = Math.max(len, GRAPH_MIN_PLIES);
+    const flipped = state.orientation === BLACK;
+    const x = ply => (ply / span * GRAPH_W).toFixed(2);
+    const y = share => ((flipped ? share : 1 - share) * GRAPH_H).toFixed(2);
+
+    const pts = [];
+    for (let ply = 0; ply <= len; ply++) {
+      const ev = graph.evals[ply];
+      if (ev) pts.push(`${x(ply)},${y(ev.share)}`);
+    }
+    const edge = flipped ? 0 : GRAPH_H;
+    if (pts.length) {
+      dom.graphLine.setAttribute('d', 'M' + pts.join(' L'));
+      const first = pts[0].split(',')[0], last = pts[pts.length - 1].split(',')[0];
+      dom.graphArea.setAttribute('d', `M${first},${edge} L${pts.join(' L')} L${last},${edge} Z`);
+    } else {
+      dom.graphLine.removeAttribute('d');
+      dom.graphArea.removeAttribute('d');
+    }
+
+    const shown = shownPly();
+    dom.graphCursor.setAttribute('x1', x(shown));
+    dom.graphCursor.setAttribute('x2', x(shown));
+    dom.graphCursor.classList.toggle('reviewing', reviewing());
+    const hover = graph.hover >= 0 && graph.hover <= len ? graph.hover : -1;
+    dom.graphHover.style.display = hover >= 0 && hover !== shown ? '' : 'none';
+    if (hover >= 0) {
+      dom.graphHover.setAttribute('x1', x(hover));
+      dom.graphHover.setAttribute('x2', x(hover));
+    }
+
+    // Readout: the hovered position, or the one on the board.
+    const ply = hover >= 0 ? hover : shown;
+    const ev = graph.evals[ply];
+    const where = ply === 0 ? 'Start' : moveLabel(ply - 1);
+    dom.graphReadout.textContent = `${where}  ${ev ? ev.text : '…'}`;
+  }
+
+  /** The ply nearest a pointer position on the graph. */
+  function graphPlyAt(e) {
+    const rect = dom.graph.getBoundingClientRect();
+    const span = Math.max(state.history.length, GRAPH_MIN_PLIES);
+    const ply = Math.round((e.clientX - rect.left) / rect.width * span);
+    return Math.max(0, Math.min(state.history.length, ply));
+  }
+
+  /** Click or drag along the graph to view those positions. */
+  function bindGraphEvents() {
+    dom.graph.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || drag) return;
+      graph.pressed = true;
+      dom.graph.setPointerCapture(e.pointerId);
+      showPly(graphPlyAt(e));
+    });
+    dom.graph.addEventListener('pointermove', (e) => {
+      graph.hover = graphPlyAt(e);
+      if (graph.pressed) showPly(graph.hover);
+      renderGraph();
+    });
+    const release = () => { graph.pressed = false; };
+    dom.graph.addEventListener('pointerup', release);
+    dom.graph.addEventListener('pointercancel', release);
+    dom.graph.addEventListener('pointerleave', () => { graph.hover = -1; renderGraph(); });
   }
 
   // ===================================================================
@@ -1379,8 +1553,9 @@
     dom.showThinking.addEventListener('change', e => setThinkingEnabled(e.target.checked));
     dom.thinkSpeed.addEventListener('input', e => setThinkSpeed(+e.target.value));
 
-    // Move list and review
+    // Move list, graph and review
     dom.moves.addEventListener('click', onMovesClick);
+    bindGraphEvents();
     dom.navFirst.addEventListener('click', () => showPly(0));
     dom.navPrev.addEventListener('click', () => showPly(shownPly() - 1));
     dom.navNext.addEventListener('click', () => showPly(shownPly() + 1));
@@ -1443,7 +1618,7 @@
   // Console helpers, for experimenting: chess.state, chess.loadFen('<fen>'),
   // chess.pgn(), chess.loadPgn('<pgn>').
   window.chess = {
-    state, C, PGN, LEVELS, think,
+    state, C, PGN, LEVELS, think, graph,
     /** The current game as PGN text. */
     pgn: currentPgn,
     /** Load a PGN game; you play the side to move at its end. Throws if it can't be read. */

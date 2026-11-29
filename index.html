@@ -79,6 +79,18 @@
         <div class="pv" id="pv"></div>
       </div>
 
+      <div class="eval-graph">
+        <div class="graph-head"><span>Evaluation</span><span id="graph-readout"></span></div>
+        <svg id="graph" viewBox="0 0 300 60" preserveAspectRatio="none"
+             aria-label="Evaluation over the game; click to view a position">
+          <path class="graph-area" id="graph-area"></path>
+          <line class="graph-mid" x1="0" y1="30" x2="300" y2="30" vector-effect="non-scaling-stroke"></line>
+          <path class="graph-line" id="graph-line" vector-effect="non-scaling-stroke"></path>
+          <line class="graph-hover" id="graph-hover" y1="0" y2="60" vector-effect="non-scaling-stroke"></line>
+          <line class="graph-cursor" id="graph-cursor" y1="0" y2="60" vector-effect="non-scaling-stroke"></line>
+        </svg>
+      </div>
+
       <div class="moves-wrap" id="moves-wrap">
         <table class="moves">
           <thead><tr><th>#</th><th>White</th><th>Black</th></tr></thead>
