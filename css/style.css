@@ -18,6 +18,15 @@
 
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
+/* A dark page: native parts (scrollbars, the level list, text boxes) follow. */
+:root { color-scheme: dark; }
+/* Slim scrollbars in the panel's greys (Firefox, Chrome/Edge 121+)... */
+* { scrollbar-width: thin; scrollbar-color: #5a5853 transparent; }
+/* ...and the same for Safari and older Chrome. */
+::-webkit-scrollbar { width: 8px; height: 8px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #5a5853; border-radius: 4px; }
+::-webkit-scrollbar-thumb:hover { background: #6e6b65; }
 body {
   background: var(--bg);
   color: var(--text);
