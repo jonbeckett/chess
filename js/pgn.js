@@ -15,7 +15,9 @@
  * Reading is deliberately forgiving, because PGN from other programs and
  * websites varies:
  *   - comments `{...}` and `; ...`, variations `(...)`, NAGs `$1` and
- *     annotations `!?` are skipped;
+ *     annotations `!?` are skipped, except that an engine evaluation in a
+ *     comment, `{[%eval 0.35]}` or `{[%eval #-3]}` (as Lichess writes
+ *     them), is kept for the move it follows;
  *   - SAN is matched by its parts (piece, target square, any
  *     disambiguation, promotion), so a missing "x", an unneeded
  *     disambiguation, a missing "=" in a promotion and "0-0" for castling
@@ -70,7 +72,8 @@ function ChessPgn(C) {
 
   /**
    * Break movetext into tokens (moves, move numbers, results), dropping
-   * comments, variations and escape lines.
+   * variations and escape lines. A brace comment in the main line comes
+   * through as one token starting with "{"; other comments are dropped.
    * @returns {string[]}
    */
   function tokenize(movetext) {
@@ -80,10 +83,12 @@ function ChessPgn(C) {
 
     for (let i = 0; i < movetext.length; i++) {
       const ch = movetext[i];
-      if (ch === '{') {                      // {comment}: skip to the closing brace
+      if (ch === '{') {                      // {comment}: up to the closing brace
         flush();
         const end = movetext.indexOf('}', i + 1);
-        i = end < 0 ? movetext.length : end;
+        const stop = end < 0 ? movetext.length : end;
+        if (!depth) tokens.push(movetext.slice(i, stop));
+        i = stop;
       } else if (ch === ';' ||               // ; comment to end of line
                  (ch === '%' && (i === 0 || movetext[i - 1] === '\n'))) {  // % escape line
         flush();
@@ -153,11 +158,13 @@ function ChessPgn(C) {
    * Parse a PGN game (or just a list of moves).
    *
    * @param {string} text
-   * @returns {{ok: true, startFen: string, moves: string[], headers: Object<string, string>,
-   *            result: string | null, warnings: string[]}
+   * @returns {{ok: true, startFen: string, moves: string[], evals: (string | undefined)[],
+   *            headers: Object<string, string>, result: string | null, warnings: string[]}
    *         | {ok: false, error: string}}
-   *   `moves` are in UCI, ready to replay from `startFen`. `result` is the
-   *   termination marker if the movetext had one ('1-0', '0-1', '1/2-1/2', '*').
+   *   `moves` are in UCI, ready to replay from `startFen`. `evals[i]` is the
+   *   `[%eval ...]` given after move i, if there was one, from White's point
+   *   of view: "0.35", "-1.2", "#3", "#-2". `result` is the termination
+   *   marker if the movetext had one ('1-0', '0-1', '1/2-1/2', '*').
    */
   function readPgn(text) {
     const fail = error => ({ ok: false, error });
@@ -178,10 +185,15 @@ function ChessPgn(C) {
     }
 
     const pos = new Position(startFen);
-    const moves = [];
+    const moves = [], evals = [];
     let result = null;
     for (const raw of tokenize(movetext)) {
       if (result !== null) break;  // anything after the result isn't part of this game
+      if (raw[0] === '{') {        // comment: keep an engine evaluation for the move before it
+        const ev = /\[%eval\s+(#?[-+]?\d+(?:\.\d+)?)/.exec(raw);
+        if (ev && moves.length) evals[moves.length - 1] = ev[1].replace('+', '');
+        continue;
+      }
       if (raw === '½-½') { result = '1/2-1/2'; continue; }
       if (RESULTS.includes(raw)) { result = raw; continue; }
       if (/^\$\d+$/.test(raw)) continue;            // NAG, e.g. $1
@@ -202,7 +214,7 @@ function ChessPgn(C) {
     if (!moves.length && !headers.FEN && !Object.keys(headers).length) {
       return fail('No moves found. A PGN game looks like: 1. e4 e5 2. Nf3 Nc6');
     }
-    return { ok: true, startFen, moves, headers, result, warnings };
+    return { ok: true, startFen, moves, evals, headers, result, warnings };
   }
 
   // ===================================================================
@@ -230,10 +242,13 @@ function ChessPgn(C) {
    * @param {Object<string, string>} [game.headers]  tags; missing roster tags get "?"
    * @param {string} game.startFen  where the game began
    * @param {string[]} game.sans    the moves in SAN
+   * @param {({nag?: number, eval?: string} | undefined)[]} [game.notes]  per move:
+   *   a NAG (2 = ?, 4 = ??, 6 = ?!) and/or an engine evaluation from White's
+   *   point of view ("0.35", "#-2"), written after it as `$2 {[%eval 0.35]}`
    * @param {string} [game.result]  '1-0', '0-1', '½-½' or '1/2-1/2'; anything else is '*' (unfinished)
    * @returns {string}
    */
-  function writePgn({ headers = {}, startFen, sans, result }) {
+  function writePgn({ headers = {}, startFen, sans, notes = [], result }) {
     const res = pgnResult(result);
     const tags = { ...headers, Result: res };
 
@@ -244,13 +259,18 @@ function ChessPgn(C) {
     }
     if (startFen !== START_FEN) lines.push('[SetUp "1"]', `[FEN ${quote(startFen)}]`);
 
-    // Movetext: numbers before White's moves, and "N..." if Black moves first.
+    // Movetext: numbers before White's moves, and "N..." before Black's
+    // when it moves first or follows a comment.
     const start = new Position(startFen);
     let moveNo = start.fullmove, whiteToMove = start.turn === WHITE;
     const tokens = [];
     sans.forEach((san, i) => {
+      const prev = notes[i - 1];
       if (whiteToMove) tokens.push(`${moveNo}. ${san}`);
-      else tokens.push(i === 0 ? `${moveNo}... ${san}` : san);
+      else tokens.push(i === 0 || (prev && prev.eval) ? `${moveNo}... ${san}` : san);
+      const note = notes[i];
+      if (note && note.nag) tokens.push('$' + note.nag);
+      if (note && note.eval) tokens.push(`{[%eval ${note.eval}]}`);
       if (!whiteToMove) moveNo++;
       whiteToMove = !whiteToMove;
     });

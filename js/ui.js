@@ -64,6 +64,18 @@
   const ANALYSIS_OPTS = { time: 400, depth: 14 };
   /** The graph's viewBox (see index.html), and the fewest moves it spans. */
   const GRAPH_W = 300, GRAPH_H = 60, GRAPH_MIN_PLIES = 20;
+  /**
+   * Move grades, by how much a move lowered the mover's winning chances
+   * (the eval bar's 0..1 share). The same scale as Lichess: its 0.1 / 0.2
+   * / 0.3 on a -1..1 scale.
+   */
+  const GRADES = [
+    { min: 0.15, mark: '??', name: 'Blunder',    nag: 4 },
+    { min: 0.10, mark: '?',  name: 'Mistake',    nag: 2 },
+    { min: 0.05, mark: '?!', name: 'Inaccuracy', nag: 6 },
+  ];
+  /** Engine lines kept per move (computer's thinking, analysis lines). */
+  const NOTE_PLIES = 10;
   /** Promotion chooser order, top to bottom. */
   const PROMOTION_CHOICES = [QUEEN, ROOK, BISHOP, KNIGHT];
 
@@ -77,7 +89,8 @@
     player: 'chess.player',        // the colour the human plays
     level: 'chess.level',          // index into LEVELS
     thinking: 'chess.thinking',    // '1' / '0': show the thinking lines
-    thinkSpeed: 'chess.thinkSpeed' // index into SPEEDS
+    thinkSpeed: 'chess.thinkSpeed', // index into SPEEDS
+    review: 'chess.review',        // JSON {evals, notes}: what the engines said about the saved game
   };
 
   /**
@@ -168,7 +181,13 @@
   const state = {
     startFen: START_FEN,  // where this game began (the initial position, or a loaded FEN)
     pos: new Position(),
-    /** @type {{move: number, san: string, uci: string}[]} */
+    /**
+     * The moves played. Computer moves also carry `think`: the computer's
+     * own search that chose them. A human move can carry `judge`: the
+     * computer's verdict on it, from the search for its reply (see
+     * judgeLastMove()). Both are saved with the game.
+     * @type {{move: number, san: string, uci: string, think?: Think, judge?: Judge}[]}
+     */
     history: [],
     legal: [],            // legal moves in `pos`, cached
     player: WHITE,        // the human's colour
@@ -179,12 +198,20 @@
     engineBusy: false,    // a search is running or being replayed
     engineStart: 0,       // performance.now() when it started
     searchId: 0,          // increments per search; stale messages are ignored
+    searchNoisy: false,   // the running search adds noise (lower levels): its scores aren't trusted for grading
     /** @type {Worker | null} */
     worker: null,
     info: null,           // latest 'info' from the engine, plus side and ply
     promo: null,          // {from, to} while the promotion chooser is open
     view: null,           // while reviewing: how many moves the shown position has; null = live game
     viewPos: null,        // the position being reviewed (null when live)
+    /**
+     * While stepping through an engine line from a move note: it branches
+     * off the game after `base` moves (`view` = base), and `idx` of its
+     * moves are shown. null otherwise.
+     * @type {{key: string, base: number, moves: number[], sans: string[], idx: number} | null}
+     */
+    line: null,
   };
 
   /** Piece <img> elements by square. Replaced wholesale by syncPieces(). */
@@ -218,7 +245,12 @@
    * the computer's play).
    */
   const graph = {
-    /** Per ply (0 = start position): {share, text} once scored, from White's point of view. */
+    /**
+     * Per ply (0 = start position), once scored, from White's point of
+     * view: {share, text}, plus `best` (UCI) and `san` (the engine's line
+     * from there) when the analysis worker scored it. Saved with the game.
+     * @type {Analysis[]}
+     */
     evals: [],
     /** @type {Worker | null} */
     worker: null,
@@ -226,6 +258,25 @@
     jobId: 0,
     hover: -1,      // ply under the pointer, or -1
     pressed: false, // pointer held down on the graph (scrubbing)
+  };
+
+  /**
+   * @typedef {{share: number, text: string, best?: string, san?: string[]}} Analysis
+   * @typedef {{share: number, text: string, depth: number, nodes: number, time: number,
+   *            pv: string[], san: string[], noisy: boolean}} Think
+   *   the computer's last completed depth: score (White's view) and line, starting with its move
+   * @typedef {{before: {share: number, text: string}, after: {share: number, text: string},
+   *            expected: string, expectedSan: string, san: string[], depth: number}} Judge
+   *   scores before (what the computer expected) and after the move, White's view;
+   *   `san` is the computer's line in reply
+   */
+
+  /** Move list: which moves have their note row open (history indexes). */
+  const notes = {
+    open: new Set(),
+    renderedLen: -1,
+    /** The engine lines in the open notes, by key ("<move>:think" etc.): {base, sans}. Rebuilt each render. */
+    lines: new Map(),
   };
 
   /** Evaluation bar contents. */
@@ -257,6 +308,8 @@
 
   /** True while the board shows an earlier position from the move list. */
   const reviewing = () => state.view !== null;
+  /** True while the board shows a position from an engine line (a kind of reviewing). */
+  const inLine = () => state.line !== null;
   /** The position on the board: the reviewed one, or the live game. */
   const shownPos = () => reviewing() ? state.viewPos : state.pos;
   /** How many moves of `history` the board is showing. */
@@ -331,10 +384,12 @@
   function renderHighlights() {
     for (const el of squareEls.values()) el.classList.remove('last', 'selected', 'target', 'capture', 'check');
 
-    const last = state.history[shownPly() - 1];
+    const line = state.line;
+    const last = line && line.idx ? line.moves[line.idx - 1]
+                                  : (state.history[shownPly() - 1] || {}).move;
     if (last) {
-      squareEls.get(moveFrom(last.move)).classList.add('last');
-      squareEls.get(moveTo(last.move)).classList.add('last');
+      squareEls.get(moveFrom(last)).classList.add('last');
+      squareEls.get(moveTo(last)).classList.add('last');
     }
     if (state.selected >= 0) {
       squareEls.get(state.selected).classList.add('selected');
@@ -352,8 +407,13 @@
     dom.board.classList.toggle('can-move', playerCanMove());
     dom.board.classList.toggle('reviewing', reviewing());
     dom.panel.classList.toggle('reviewing', reviewing());  // hides the live-only sections
+    dom.board.classList.toggle('in-line', inLine());
+    dom.reviewTag.classList.toggle('in-line', inLine());
     dom.reviewTag.hidden = !reviewing();
-    if (reviewing()) {
+    if (line) {
+      const where = line.idx ? lineMoveLabel(line.idx - 1) : 'start of line';
+      dom.reviewTag.textContent = `Engine line: ${where} (${line.idx}/${line.moves.length}) · back to game ›`;
+    } else if (reviewing()) {
       const where = state.view === 0 ? 'start position' : moveLabel(state.view - 1);
       dom.reviewTag.textContent = `Viewing ${where} · back to game ›`;
     }
@@ -622,12 +682,15 @@
   // Game flow
   // ===================================================================
 
-  /** Play a legal move (from either side) and update everything. */
-  function commitMove(m, animate) {
+  /**
+   * Play a legal move (from either side) and update everything.
+   * @param {object} [extra]  more fields for its history entry, e.g. `think`
+   */
+  function commitMove(m, animate, extra) {
     const pos = state.pos;
     const san = pos.san(m, state.legal);  // SAN must be worked out before the move is made
     pos.make(m);
-    state.history.push({ move: m, san, uci: pos.uci(m) });
+    state.history.push({ move: m, san, uci: pos.uci(m), ...extra });
     state.selected = -1;
     afterPositionChange({ from: moveFrom(m), to: moveTo(m) }, animate);
   }
@@ -646,7 +709,9 @@
     const len = state.history.length;
     ply = Math.max(0, Math.min(len, ply));
     const prev = shownPly();
-    if (ply === prev) return;
+    const leavingLine = inLine();
+    state.line = null;
+    if (ply === prev && !leavingLine) return;
     if (state.promo) hidePromotion();
     state.selected = -1;
     if (ply === len) {
@@ -656,7 +721,7 @@
       state.viewPos = positionAt(ply);
     }
     // One step forward slides the moving piece; anything else just matches up.
-    const step = ply === prev + 1 ? state.history[prev].move : 0;
+    const step = ply === prev + 1 && !leavingLine ? state.history[prev].move : 0;
     syncPieces(step ? { from: moveFrom(step), to: moveTo(step) } : null, true);
     renderHighlights();
     renderMoves();
@@ -674,6 +739,79 @@
   function exitReview() {
     state.view = null;
     state.viewPos = null;
+    state.line = null;
+  }
+
+  // ===================================================================
+  // Stepping through engine lines
+  // ===================================================================
+
+  /**
+   * Show an engine line from a move note (see notes.lines) on the board,
+   * with its first `idx` moves played. The line is copied, so it stays
+   * put while the notes update. Its SAN is matched against the legal
+   * moves; it came from our own engine, so it should all match, but it
+   * stops at anything that doesn't.
+   */
+  function enterLine(key, idx) {
+    const src = notes.lines.get(key);
+    if (!src) return;
+    const pos = positionAt(src.base), moves = [];
+    for (const san of src.sans) {
+      const legal = pos.legalMoves();
+      const m = legal.find(mv => pos.san(mv, legal) === san);
+      if (!m) break;
+      moves.push(m);
+      pos.make(m);
+    }
+    if (!moves.length) return;
+    if (state.promo) hidePromotion();
+    state.selected = -1;
+    // Within the same line, a click is a step (and slides one move); else redraw.
+    const same = state.line && state.line.key === key && state.line.base === src.base;
+    const from = same ? state.line.idx : -1;
+    state.view = src.base;
+    state.line = { key, base: src.base, moves, sans: src.sans.slice(0, moves.length), idx: Math.max(from, 0) };
+    showLineMove(Math.max(1, Math.min(idx, moves.length)), from);
+  }
+
+  /** Show move `idx` of the current line (0 = where it branches off). */
+  function showLineMove(idx, from = state.line.idx) {
+    const line = state.line;
+    idx = Math.max(0, Math.min(line.moves.length, idx));
+    if (idx === from) return;
+    line.idx = idx;
+    const pos = positionAt(line.base);
+    for (let k = 0; k < idx; k++) pos.make(line.moves[k]);
+    state.viewPos = pos;
+    // One step forward slides the moving piece; anything else just matches up.
+    const step = idx === from + 1 ? line.moves[from] : 0;
+    syncPieces(step ? { from: moveFrom(step), to: moveTo(step) } : null, true);
+    renderHighlights();
+    renderMoves();
+    updateStatus();
+  }
+
+  /** Move `k` of the current line as text, e.g. "13. Bg5". */
+  function lineMoveLabel(k) {
+    const line = state.line, ply = startPly() + line.base + k, num = (ply >> 1) + 1;
+    return `${num}${ply % 2 ? '…' : '.'} ${line.sans[k]}`;
+  }
+
+  /**
+   * Move-list navigation, from the buttons and keys. In a line, back and
+   * forward step through it, "first" goes to where it branches off, and
+   * "leave" returns to that move of the game; otherwise they step through
+   * the game. "last" always returns to the live game.
+   * @param {'first' | 'prev' | 'next' | 'last' | 'leave'} where
+   */
+  function navigate(where) {
+    const line = state.line;
+    if (where === 'last') showPly(state.history.length);
+    else if (line && where === 'leave') showPly(line.base);
+    else if (line) showLineMove(where === 'first' ? 0 : line.idx + (where === 'next' ? 1 : -1));
+    else if (where === 'first') showPly(0);
+    else if (where === 'prev' || where === 'next') showPly(shownPly() + (where === 'next' ? 1 : -1));
   }
 
   /**
@@ -699,9 +837,10 @@
 
   /**
    * Start a new game from `fen`, or from the initial position, optionally
-   * with `moves` (UCI) already played (a loaded PGN).
+   * with `moves` (UCI) already played (a loaded PGN), and `evals` for them
+   * (the PGN's `[%eval]` comments, see readPgn), which save analysing them.
    */
-  function newGame(fen, moves = []) {
+  function newGame(fen, moves = [], evals = []) {
     cancelEngine();
     hidePromotion();
     exitReview();
@@ -709,7 +848,12 @@
     state.pos = new Position(state.startFen);
     state.history = [];
     graph.evals = [];
+    notes.open.clear();
     replayMoves(moves);
+    state.history.forEach((h, i) => {
+      const score = parsePgnEval(evals[i]);
+      if (score) graph.evals[i + 1] = { share: scoreToBar(score, WHITE)[0], text: formatScore(score, WHITE) };
+    });
     state.selected = -1;
     state.info = null;
     renderInfo();
@@ -730,6 +874,7 @@
 
     while (history.length > i) { state.pos.unmake(); history.pop(); }
     graph.evals.length = Math.min(graph.evals.length, history.length + 1);
+    for (const j of notes.open) if (j >= history.length) notes.open.delete(j);
     state.selected = -1;
     state.info = null;
     renderInfo();
@@ -760,10 +905,10 @@
   }
 
   /** Start a new game from a FEN (plus any moves from a PGN), with the human playing `side`. */
-  function loadPosition(fen, side, moves = []) {
+  function loadPosition(fen, side, moves = [], evals = []) {
     cancelEngine();
     applyPlayer(side);
-    newGame(fen, moves);
+    newGame(fen, moves, evals);
   }
 
   /**
@@ -811,6 +956,7 @@
     state.engineBusy = true;
     state.engineStart = performance.now();
     const id = ++state.searchId;
+    state.searchNoisy = !!LEVELS[state.level].opts.noise;
     // Send the start position plus the moves so the engine can see repetitions.
     ensureWorker().postMessage({
       cmd: 'go', id, fen: state.startFen,
@@ -858,8 +1004,46 @@
       updateThinkCount();
       updateSkipButton();
       const m = msg.move && state.pos.moveFromUci(msg.move, state.legal);
-      if (m) commitMove(m, true); else updateStatus();
+      if (m) commitMove(m, true, { think: thinkRecord(id) }); else updateStatus();
     }, wait);
+  }
+
+  /** The search's last completed depth, to keep with the move it chose. */
+  function thinkRecord(id) {
+    const info = state.info;
+    if (!info || info.id !== id || !info.score) return undefined;
+    const [share] = scoreToBar(info.score, info.side);
+    return {
+      share, text: formatScore(info.score, info.side),
+      depth: info.depth, nodes: info.nodes, time: info.time,
+      pv: info.pv.slice(0, NOTE_PLIES), san: info.san.slice(0, NOTE_PLIES),
+      noisy: state.searchNoisy,
+    };
+  }
+
+  /**
+   * Judge the human's last move with the computer's search for its reply.
+   * Its previous search (kept on the move before) ended with a score and a
+   * line that included the reply it expected; this search scores the
+   * position the human actually made. Called on each depth, so the verdict
+   * firms up as the search deepens. Only when neither search had noise
+   * (at the lower levels the scores are too rough to grade with; the
+   * background analysis grades those moves instead).
+   */
+  function judgeLastMove(info) {
+    const j = state.history.length - 1;
+    const prev = j > 0 && state.history[j - 1].think;
+    if (state.searchNoisy || !prev || prev.noisy || prev.pv.length < 2 || !info.score ||
+        prev.pv[0] !== state.history[j - 1].uci) return;
+    const [share] = scoreToBar(info.score, info.side);
+    state.history[j].judge = {
+      before: { share: prev.share, text: prev.text },
+      after: { share, text: formatScore(info.score, info.side) },
+      expected: prev.pv[1], expectedSan: prev.san[1],
+      san: info.san.slice(0, NOTE_PLIES), depth: info.depth,
+    };
+    renderMoves();
+    saveReview();
   }
 
   // ===================================================================
@@ -879,6 +1063,7 @@
       if (msg.type === 'info') {
         state.info = { ...msg, side: state.pos.turn, ply: startPly() + state.history.length };
         renderInfo();
+        judgeLastMove(state.info);
         if (think.enabled) think.view.setPv(msg.pv);
       } else if (msg.type === 'line') {
         if (!think.enabled) continue;
@@ -953,34 +1138,196 @@
   // Side panel: move list
   // ===================================================================
 
+  /** Create an element with a class and text. */
+  function makeEl(tag, className, text) {
+    const e = document.createElement(tag);
+    if (className) e.className = className;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+
+  /** The colour that played move `j` of the history. */
+  const moverOf = j => j % 2 ? opponent(startSide()) : startSide();
+
+  /**
+   * What the engines make of move `j`, or null if nothing yet. Uses the
+   * computer's live verdict (`judge`) if there is one, otherwise the
+   * background analysis of the positions before and after it.
+   * @returns {{source: 'search' | 'analysis', before: {share: number, text: string},
+   *            after: {share: number, text: string}, best?: string, bestSan?: string,
+   *            san?: string[], depth?: number, isBest: boolean, drop: number,
+   *            grade: typeof GRADES[number] | undefined} | null}
+   */
+  function moveReview(j) {
+    const h = state.history[j];
+    let r;
+    if (h.judge) {
+      const jd = h.judge;
+      r = { source: 'search', before: jd.before, after: jd.after, best: jd.expected,
+            bestSan: jd.expectedSan, san: jd.san, depth: jd.depth };
+    } else {
+      const a = graph.evals[j], b = graph.evals[j + 1];
+      if (!a || !b) return null;
+      r = { source: 'analysis', before: a, after: b, best: a.best, bestSan: a.san && a.san[0], san: b.san };
+    }
+    // Winning chances are White's share; turn them round for Black.
+    const mine = share => moverOf(j) === WHITE ? share : 1 - share;
+    r.isBest = r.best === h.uci;
+    r.drop = mine(r.before.share) - mine(r.after.share);
+    r.grade = r.isBest ? undefined : GRADES.find(g => r.drop >= g.min);
+    return r;
+  }
+
+  /** SAN moves -> "12… Nf6 13. Bg5 h6", the first being played at absolute `ply`. */
+  function formatLine(sans, ply) {
+    return sans.map((san, k) => {
+      const num = (ply >> 1) + 1, p = ply++;
+      return p % 2 === 0 ? `${num}. ${san}` : k === 0 ? `${num}… ${san}` : san;
+    }).join(' ');
+  }
+
+  /** A node count -> "850k", "1.2M". */
+  const formatNodes = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : Math.round(n / 1000) + 'k';
+
+  /** The eval shown beside move `j`: the analysis, or failing that the computer's own score. */
+  function moveEvalText(j) {
+    const h = state.history[j], ev = graph.evals[j + 1];
+    return ev ? ev.text : h.judge ? h.judge.after.text : h.think ? h.think.text : '';
+  }
+
+  /** One move cell: SAN, any grade mark, and the eval chip that opens the note. */
+  function moveCell(j, shown) {
+    const h = state.history[j], td = makeEl('td');
+    td.dataset.ply = j + 1;
+    if (j === shown - 1) td.classList.add('current');
+    const r = moveReview(j);
+    const wrap = makeEl('span', 'mv');
+    wrap.append(makeEl('span', 'san', h.san));
+    if (r && r.grade) {
+      const mark = makeEl('span', 'mark grade-' + r.grade.nag, r.grade.mark);
+      mark.title = r.grade.name;
+      wrap.append(mark);
+    } else if (r && r.isBest) {
+      const mark = makeEl('span', 'mark best', '✓');
+      mark.title = r.source === 'search' ? 'The move the computer expected' : "The engine's top choice";
+      wrap.append(mark);
+    }
+    const text = moveEvalText(j);
+    if (text || h.think || r) {
+      const chip = makeEl('button', 'chip' + (h.think ? ' think' : '') + (notes.open.has(j) ? ' open' : ''), text);
+      chip.type = 'button';
+      chip.dataset.note = j;
+      chip.title = h.think ? "Show the computer's thinking" : 'Show what the engine thought of this move';
+      wrap.append(chip);
+    }
+    td.append(wrap);
+    return td;
+  }
+
+  /** The note row under a move: the computer's thinking for it, and the engines' verdict on it. */
+  /**
+   * An engine line's moves as clickable spans ("12… Nf6", "13. Bg5", ...),
+   * registered in notes.lines under `key`. The move on the board, if this
+   * line is being viewed, is marked `on`.
+   */
+  function lineMoves(sans, base, key) {
+    notes.lines.set(key, { base, sans });
+    const viewing = state.line && state.line.key === key ? state.line.idx : 0;
+    const frag = document.createDocumentFragment();
+    sans.forEach((san, k) => {
+      const ply = startPly() + base + k, num = (ply >> 1) + 1;
+      const text = ply % 2 === 0 ? `${num}. ${san}` : k === 0 ? `${num}… ${san}` : san;
+      const span = makeEl('span', 'lm' + (viewing === k + 1 ? ' on' : ''), text);
+      span.dataset.line = key;
+      span.dataset.k = k + 1;
+      if (k) frag.append(' ');
+      frag.append(span);
+    });
+    return frag;
+  }
+
+  function noteRow(j) {
+    const h = state.history[j], r = moveReview(j);
+    const box = makeEl('div', 'note');
+    const para = (...parts) => {
+      const p = makeEl('p');
+      p.append(...parts);
+      box.append(p);
+      return p;
+    };
+    // An engine line: its score, then its moves, each clickable to see it
+    // on the board. `base` is the history index it starts from.
+    const line = (text, sans, base, key) => {
+      const span = makeEl('span', 'line');
+      if (text) span.append(makeEl('b', '', text), ' ');
+      span.append(lineMoves(sans, base, key));
+      return span;
+    };
+
+    box.append(makeEl('div', 'note-head', moveLabel(j)));
+    if (h.think) {
+      const t = h.think;
+      para(makeEl('span', 'label', "Computer's thinking"),
+           ` · depth ${t.depth} · ${formatNodes(t.nodes)} nodes · ${(t.time / 1000).toFixed(1)}s`);
+      para(line(t.text, t.san, j, j + ':think'));
+    }
+    if (r) {
+      const live = r.source === 'search';
+      const pct = share => Math.round((moverOf(j) === WHITE ? share : 1 - share) * 100) + '%';
+      if (r.grade) {
+        para(makeEl('span', 'mark grade-' + r.grade.nag, r.grade.mark + ' ' + r.grade.name),
+             ` · ${colourName(moverOf(j))}'s chances ${pct(r.before.share)} → ${pct(r.after.share)}`);
+      } else if (r.isBest) {
+        para(makeEl('span', 'mark best', live ? '✓ The move the computer expected' : "✓ The engine's top choice"));
+      }
+      if (r.bestSan && !r.isBest) {
+        para(live ? 'The computer expected ' : 'The engine preferred ',
+             line('', [r.bestSan], j, j + ':best'), ` (${r.before.text}).`);
+      }
+      if (r.san && r.san.length) {
+        para(makeEl('span', 'label', live ? 'Its reply' : 'Then'), ' ', line(r.after.text, r.san, j + 1, j + ':after'));
+      } else if (!h.think) {
+        para('Eval after it: ', makeEl('b', '', r.after.text));
+      }
+      box.append(makeEl('div', 'note-src', live
+        ? `From the computer's search for its reply (depth ${r.depth}).`
+        : 'From the background analysis.'));
+    } else if (!h.think) {
+      box.append(makeEl('div', 'note-src', 'Not analysed yet.'));
+    }
+
+    const row = makeEl('tr', 'note-row');
+    row.dataset.note = j;
+    const td = makeEl('td');
+    td.colSpan = 3;
+    td.append(box);
+    row.append(td);
+    return row;
+  }
+
   /**
    * Rebuild the move table, plus a result row once the game is over. Each
    * move cell carries `data-ply` (moves played up to and including it), so
-   * clicking it shows that position.
+   * clicking it shows that position. A move's eval chip opens a note row
+   * under its line.
    */
   function renderMoves() {
+    const scroll = dom.movesWrap.scrollTop;
     dom.moves.textContent = '';
+    notes.lines.clear();
     const history = state.history, base = startPly(), shown = shownPly();
     for (let i = 0; i < history.length;) {
       const ply = base + i;
-      const row = document.createElement('tr');
-      const num = document.createElement('td');
-      num.textContent = (ply >> 1) + 1 + '.';
-      row.append(num);
+      const row = makeEl('tr');
+      row.append(makeEl('td', '', (ply >> 1) + 1 + '.'));
       // Cells hold history indexes: -1 = empty, -2 = "…" (a game starting
       // with Black to move opens with "N. … move").
       const cells = ply % 2 ? [-2, i++] : [i++, i < history.length ? i++ : -1];
       for (const j of cells) {
-        const td = document.createElement('td');
-        if (j === -2) { td.textContent = '…'; td.classList.add('ellipsis'); }
-        else if (j >= 0) {
-          td.textContent = history[j].san;
-          td.dataset.ply = j + 1;
-          if (j === shown - 1) td.classList.add('current');
-        }
-        row.append(td);
+        row.append(j >= 0 ? moveCell(j, shown) : j === -2 ? makeEl('td', 'ellipsis', '…') : makeEl('td'));
       }
       dom.moves.append(row);
+      for (const j of cells) if (j >= 0 && notes.open.has(j)) dom.moves.append(noteRow(j));
     }
     if (state.over) {
       const row = document.createElement('tr');
@@ -991,19 +1338,38 @@
       row.append(td);
       dom.moves.append(row);
     }
-    const current = dom.moves.querySelector('.current');
-    if (!reviewing()) dom.movesWrap.scrollTop = dom.movesWrap.scrollHeight;
-    else if (current) current.scrollIntoView({ block: 'nearest' });
-    dom.navFirst.disabled = dom.navPrev.disabled = shown === 0;
-    dom.navNext.disabled = dom.navLast.disabled = !reviewing();
+    // Follow the game as moves arrive, and the reviewed move; otherwise
+    // (a note opening, an eval arriving) stay where the reader is.
+    // In a line, keep its current move in sight instead.
+    const current = dom.moves.querySelector(inLine() ? '.lm.on' : '.current');
+    if (history.length !== notes.renderedLen && !reviewing()) dom.movesWrap.scrollTop = dom.movesWrap.scrollHeight;
+    else dom.movesWrap.scrollTop = scroll;
+    if (reviewing() && current) current.scrollIntoView({ block: 'nearest' });
+    notes.renderedLen = history.length;
+    const line = state.line;
+    dom.navFirst.disabled = dom.navPrev.disabled = line ? line.idx === 0 : shown === 0;
+    dom.navNext.disabled = line ? line.idx === line.moves.length : !reviewing();
+    dom.navLast.disabled = !reviewing();
     dom.moveNav.classList.toggle('reviewing', reviewing());
     renderGraph();
   }
 
-  /** A click on a move in the table shows the position after it. */
+  /** A click on a move in the table shows the position after it; one on its eval chip opens its note. */
   function onMovesClick(e) {
+    if (drag) return;
+    const lm = e.target.closest('.lm');
+    if (lm) { enterLine(lm.dataset.line, +lm.dataset.k); return; }
+    const chip = e.target.closest('.chip');
+    if (chip) {
+      const j = +chip.dataset.note;
+      if (!notes.open.delete(j)) notes.open.add(j);
+      renderMoves();
+      const note = dom.moves.querySelector(`.note-row[data-note="${j}"]`);
+      if (note) note.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     const td = e.target.closest('td[data-ply]');
-    if (td && !drag) showPly(+td.dataset.ply);
+    if (td) showPly(+td.dataset.ply);
   }
 
   // ===================================================================
@@ -1079,17 +1445,8 @@
     dom.evalVal.textContent = formatScore(info.score, info.side);
     setEvalBar(...scoreToBar(info.score, info.side));
 
-    const nodes = info.nodes >= 1e6 ? (info.nodes / 1e6).toFixed(1) + 'M' : Math.round(info.nodes / 1000) + 'k';
-    dom.evalMeta.textContent = `depth ${info.depth} · ${nodes} nodes · ${(info.time / 1000).toFixed(1)}s`;
-
-    let ply = info.ply;
-    const parts = info.san.map((san, k) => {
-      const num = (ply >> 1) + 1;
-      const text = ply % 2 === 0 ? `${num}. ${san}` : k === 0 ? `${num}… ${san}` : san;
-      ply++;
-      return text;
-    });
-    dom.pv.textContent = parts.join(' ');
+    dom.evalMeta.textContent = `depth ${info.depth} · ${formatNodes(info.nodes)} nodes · ${(info.time / 1000).toFixed(1)}s`;
+    dom.pv.textContent = formatLine(info.san, info.ply);
     dom.pv.title = dom.pv.textContent;  // full line on hover when it is truncated
   }
 
@@ -1127,7 +1484,7 @@
         const r = status.result;
         graph.evals[ply] = r === DRAW ? { share: 0.5, text: '½' }
                                       : { share: r === WHITE_WINS ? 1 : 0, text: r };
-        renderGraph();
+        renderMoves();
         continue;
       }
       const id = ++graph.jobId;
@@ -1141,15 +1498,22 @@
     }
   }
 
-  /** Store a finished score, unless the game has changed since it was asked for. */
+  /**
+   * Store a finished score, with the engine's best move and line, unless
+   * the game has changed since it was asked for.
+   */
   function onAnalysisMessage(e) {
     const msg = e.data, job = graph.job;
-    if (msg.type !== 'bestmove' || !job || msg.id !== job.id) return;
+    if (!job || msg.id !== job.id) return;
+    if (msg.type === 'info') { job.san = msg.san; return; }  // the latest line; kept for the result
+    if (msg.type !== 'bestmove') return;
     graph.job = null;
     if (msg.score && job.key === gameKey(job.ply)) {
       const [share] = scoreToBar(msg.score, job.side);
-      graph.evals[job.ply] = { share, text: formatScore(msg.score, job.side) };
-      renderGraph();
+      graph.evals[job.ply] = { share, text: formatScore(msg.score, job.side),
+                               best: msg.move, san: (job.san || []).slice(0, NOTE_PLIES) };
+      renderMoves();  // the evals and grades beside the moves, and the graph
+      saveReview();
     }
     pumpAnalysis();
   }
@@ -1184,6 +1548,7 @@
     dom.graphCursor.setAttribute('x1', x(shown));
     dom.graphCursor.setAttribute('x2', x(shown));
     dom.graphCursor.classList.toggle('reviewing', reviewing());
+    dom.graphCursor.classList.toggle('in-line', inLine());
     const hover = graph.hover >= 0 && graph.hover <= len ? graph.hover : -1;
     dom.graphHover.style.display = hover >= 0 && hover !== shown ? '' : 'none';
     if (hover >= 0) {
@@ -1231,7 +1596,10 @@
 
   function updateStatus() {
     dom.status.classList.remove('thinking');
-    if (reviewing()) {
+    if (inLine()) {
+      const busy = state.engineBusy ? ' · computer thinking' : '';
+      dom.status.textContent = `Engine line${busy} — ← → to step, Esc to leave`;
+    } else if (reviewing()) {
       const where = state.view === 0 ? 'the start position' : moveLabel(state.view - 1);
       const busy = state.engineBusy ? ' · computer thinking' : '';
       dom.status.textContent = `Viewing ${where}${busy} — End to return`;
@@ -1293,10 +1661,46 @@
   // Saving and restoring
   // ===================================================================
 
-  /** The game is saved as its start FEN plus the UCI moves since. */
+  /**
+   * The game is saved as its start FEN plus the UCI moves since, and
+   * beside them what the engines said about it, so a reload needn't
+   * analyse it all again.
+   */
   function saveGame() {
     store.set(STORAGE_KEYS.fen, state.startFen);
     store.set(STORAGE_KEYS.moves, JSON.stringify(state.history.map(h => h.uci)));
+    saveReview();
+  }
+
+  /** Save the analysis and each move's thinking and verdict (see restoreReview). */
+  function saveReview() {
+    store.set(STORAGE_KEYS.review, JSON.stringify({
+      evals: graph.evals,  // holes become null
+      notes: state.history.map(h => h.think || h.judge ? { think: h.think, judge: h.judge } : null),
+    }));
+  }
+
+  /**
+   * Put the saved analysis back on the restored game. Only what fits the
+   * moves that replayed is kept; anything malformed is dropped.
+   */
+  function restoreReview() {
+    let saved = null;
+    try { saved = JSON.parse(store.get(STORAGE_KEYS.review) || 'null'); } catch (_) { /* corrupt: re-analyse */ }
+    if (!saved || typeof saved !== 'object') return;
+    const scored = v => !!v && typeof v.share === 'number' && typeof v.text === 'string';
+    const len = state.history.length;
+    if (Array.isArray(saved.evals)) {
+      saved.evals.slice(0, len + 1).forEach((ev, ply) => { if (scored(ev)) graph.evals[ply] = ev; });
+    }
+    if (Array.isArray(saved.notes)) {
+      saved.notes.slice(0, len).forEach((note, j) => {
+        if (!note) return;
+        const t = note.think, jd = note.judge;
+        if (scored(t) && Array.isArray(t.pv) && Array.isArray(t.san)) state.history[j].think = t;
+        if (jd && scored(jd.before) && scored(jd.after) && Array.isArray(jd.san)) state.history[j].judge = jd;
+      });
+    }
   }
 
   /** Restore settings and the saved game. Bad data is ignored. */
@@ -1314,6 +1718,7 @@
     try { moves = JSON.parse(store.get(STORAGE_KEYS.moves) || '[]'); } catch (_) { /* corrupt: start fresh */ }
     if (!Array.isArray(moves)) moves = [];
     replayMoves(moves);  // up to the first move that no longer makes sense
+    restoreReview();
 
     const speed = store.get(STORAGE_KEYS.thinkSpeed);
     setThinkSpeed(speed !== null && SPEEDS[+speed] ? +speed : DEFAULT_SPEED);
@@ -1395,8 +1800,27 @@
       },
       startFen: state.startFen,
       sans: state.history.map(h => h.san),
+      notes: state.history.map((h, j) => {
+        const r = moveReview(j), text = moveEvalText(j);
+        return {
+          nag: r && r.grade ? r.grade.nag : undefined,
+          // "+0.35" -> "0.35"; results ("1-0", "½") aren't evaluations.
+          eval: /^[-+]?\d|^#/.test(text) ? text.replace('+', '') : undefined,
+        };
+      }),
       result: state.over ? state.over.result : '*',
     });
+  }
+
+  /** A PGN `[%eval]` value ("0.35", "#-2"; White's view) -> an engine score, or null. */
+  function parsePgnEval(text) {
+    if (!text) return null;
+    if (text[0] === '#') {
+      const mate = parseInt(text.slice(1), 10);
+      return mate ? { mate } : null;
+    }
+    const pawns = parseFloat(text);
+    return Number.isFinite(pawns) ? { cp: Math.round(pawns * 100) } : null;
   }
 
   /** Open the dialog showing `text`, or the current game. */
@@ -1455,7 +1879,7 @@
     // "turn" means: play the side to move at the end of the game.
     const side = dom.pgnSide.value === 'turn' ? r.endTurn : +dom.pgnSide.value;
     dom.pgnDialog.close();
-    loadPosition(r.startFen, side, r.moves);
+    loadPosition(r.startFen, side, r.moves, r.evals);
   }
 
   /** Save the dialog's PGN as a .pgn file (works from file:// too). */
@@ -1478,18 +1902,19 @@
   /**
    * F flip · ← → step through the game · Home / End first / latest
    * position · Backspace take back · Esc deselect · S skip thinking.
+   * In an engine line (see navigate()): ← → step through it, Home goes to
+   * where it branches off, Esc back to that move of the game, End to the
+   * live game.
    */
   function onKeyDown(e) {
     if (dom.fenDialog.open || dom.pgnDialog.open || e.target.closest('select, input, textarea')) return;
     if (e.ctrlKey || e.metaKey || e.altKey || drag) return;
     const key = (e.key || '').toLowerCase();  // autofill can send keydown with no key
-    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
-    if (step) { e.preventDefault(); showPly(shownPly() + step); }
-    else if (e.key === 'Home') { e.preventDefault(); showPly(0); }
-    else if (e.key === 'End') { e.preventDefault(); showPly(state.history.length); }
+    const nav = { ArrowLeft: 'prev', ArrowRight: 'next', Home: 'first', End: 'last' }[e.key];
+    if (nav) { e.preventDefault(); navigate(nav); }
     else if (e.key === 'Backspace') { e.preventDefault(); takeBack(); }
     else if (key === 'f') flipBoard();
-    else if (e.key === 'Escape') select(-1);
+    else if (e.key === 'Escape') { if (inLine()) navigate('leave'); else select(-1); }
     else if (key === 's') skipThinking();
   }
 
@@ -1556,10 +1981,10 @@
     // Move list, graph and review
     dom.moves.addEventListener('click', onMovesClick);
     bindGraphEvents();
-    dom.navFirst.addEventListener('click', () => showPly(0));
-    dom.navPrev.addEventListener('click', () => showPly(shownPly() - 1));
-    dom.navNext.addEventListener('click', () => showPly(shownPly() + 1));
-    dom.navLast.addEventListener('click', () => showPly(state.history.length));
+    dom.navFirst.addEventListener('click', () => navigate('first'));
+    dom.navPrev.addEventListener('click', () => navigate('prev'));
+    dom.navNext.addEventListener('click', () => navigate('next'));
+    dom.navLast.addEventListener('click', () => navigate('last'));
 
     // FEN dialog
     $('fen-open').addEventListener('click', () => openFenDialog());
@@ -1627,7 +2052,7 @@
       if (!r.ok) throw new Error(r.error);
       const pos = new Position(r.startFen);
       for (const uci of r.moves) pos.make(pos.moveFromUci(uci));
-      loadPosition(r.startFen, pos.turn, r.moves);
+      loadPosition(r.startFen, pos.turn, r.moves, r.evals);
     },
     /** Start a new game from `fen`. Throws if it's not valid. */
     loadFen(fen) {

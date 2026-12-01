@@ -129,6 +129,11 @@ body {
   box-shadow: 0 2px 8px rgba(0, 0, 0, .4);
 }
 .review-tag:hover:not(:disabled) { background: #e8bd45; }
+/* Viewing an engine line from a move note: the same, in blue. */
+:root { --line: #6aa6e0; }
+.board.in-line { box-shadow: 0 0 0 5px var(--line), 0 6px 24px rgba(0, 0, 0, .45); }
+.review-tag.in-line { background: var(--line); }
+.review-tag.in-line:hover:not(:disabled) { background: #86b8ea; }
 .board.dragging, .board.dragging * { cursor: grabbing !important; }
 
 /* Promotion chooser */
@@ -227,6 +232,7 @@ button.primary:hover { background: #8cb65a; }
 .graph-mid { stroke: #8a877f; stroke-width: 1; stroke-dasharray: 3 3; }
 .graph-cursor { stroke: var(--accent); stroke-width: 2; }
 .graph-cursor.reviewing { stroke: var(--gold); }
+.graph-cursor.in-line { stroke: var(--line); }
 .graph-hover { stroke: #ffffff80; stroke-width: 1; }
 
 .moves-wrap { flex: 1; overflow-y: auto; }
@@ -358,3 +364,45 @@ button.primary:hover { background: #8cb65a; }
 .dialog-buttons { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
 .dialog-buttons .spacer { flex: 1; }
 .moves td.ellipsis { color: var(--muted); }
+
+/* Move cells: SAN, a grade mark, then the eval chip at the right. */
+.moves .mv { display: flex; align-items: baseline; gap: 3px; }
+.moves .mark { font-weight: 700; font-size: 12px; }
+.mark.grade-6 { color: #e8c46a; }  /* ?! inaccuracy */
+.mark.grade-2 { color: #f0a050; }  /* ?  mistake */
+.mark.grade-4 { color: #ff7a6e; }  /* ?? blunder */
+.mark.best { color: #9cc97a; font-weight: 400; }
+.moves .chip {
+  margin-left: auto; padding: 0 3px 0 4px; border: 0; border-radius: 3px; background: none;
+  font-size: 11px; font-weight: 400; color: var(--muted); white-space: nowrap; line-height: 1.5;
+}
+.moves .chip:hover:not(:disabled) { background: #ffffff1a; color: var(--text); }
+/* An accent dot: the computer's own thinking is kept for this move. */
+.moves .chip.think::before {
+  content: ''; display: inline-block; width: 5px; height: 5px; margin-right: 4px;
+  border-radius: 50%; background: var(--accent); vertical-align: 1px;
+}
+.moves .chip::after { content: '▸'; margin-left: 3px; font-size: 9px; opacity: .7; }
+.moves .chip.open::after { content: '▾'; }
+.moves .chip.open { color: var(--text); background: #ffffff14; }
+.moves td.current .chip { color: #ddd; }
+
+/* The note row under a move. */
+.moves tr.note-row td {
+  width: auto; text-align: left; color: inherit;  /* not the number column's look */
+  padding: 0 8px 6px 44px; background: none !important;
+}
+.moves .note {
+  font-size: 12px; line-height: 1.45; color: #d6d3cd;
+  background: #00000028; border-left: 2px solid #ffffff20; border-radius: 3px;
+  padding: 6px 9px;
+}
+.moves .note p { margin: 2px 0; }
+.moves .note .note-head { font-weight: 600; color: var(--text); margin-bottom: 2px; }
+.moves .note .label { color: var(--muted); }
+.moves .note .line b { color: var(--text); margin-right: 2px; }
+/* Line moves: click to see them on the board. */
+.moves .note .lm { cursor: pointer; border-radius: 3px; padding: 0 2px; margin: 0 -2px; }
+.moves .note .lm:hover { background: #ffffff1a; color: var(--text); }
+.moves .note .lm.on { background: var(--line); color: #1e1c18; font-weight: 600; }
+.moves .note .note-src { margin-top: 3px; font-size: 11px; color: var(--muted); font-style: italic; }

@@ -86,6 +86,19 @@ for (const [name, pgn, expected, extra] of READ_CASES) {
   const back = P.readPgn(text);
   check('Long game round trip', back.ok && finalFen(C.START_FEN, back.moves) === pos.fen() && back.result === '*');
 }
-check('pgnDate', P.pgnDate(new Date(2026, 0, 5)) === '2026.01.05');
+{
+  // Engine evaluations and NAGs: written after their moves, read back.
+  const text = P.writePgn({ startFen: C.START_FEN, sans: ['e4', 'e5', 'Qh5', 'Ke7'],
+                            notes: [{ eval: '0.3' }, { eval: '0.25' }, { nag: 6, eval: '-0.1' }, { nag: 4, eval: '#2' }] });
+  check('Export notes', text.includes('1. e4 {[%eval 0.3]} 1... e5 {[%eval 0.25]} 2. Qh5 $6 {[%eval -0.1]} 2... Ke7 $4'),
+        JSON.stringify(text.split('\n\n')[1]));
+  const back = P.readPgn(text);
+  check('Notes round trip', back.ok && back.moves.length === 4 && back.evals.join(',') === '0.3,0.25,-0.1,#2',
+        back.ok ? back.evals.join(',') : back.error);
+  const lichess = P.readPgn('1. e4 { [%eval 0.18] [%clk 0:03:00] } 1... c5 { [%eval +0.25] } (1... e5 { [%eval 9.9] }) 2. Nf3');
+  check('Lichess-style eval comments', lichess.ok && lichess.evals[0] === '0.18' && lichess.evals[1] === '0.25' &&
+        lichess.evals[2] === undefined && lichess.moves.length === 3, lichess.ok ? JSON.stringify(lichess.evals) : lichess.error);
+}
+check('pgnDate',P.pgnDate(new Date(2026, 0, 5)) === '2026.01.05');
 
 process.exit(allPassed ? 0 : 1);
