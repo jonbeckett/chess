@@ -18,6 +18,7 @@ Open `index.html` directly in a browser, or serve the folder (`npx serve .`).
 | `js/ui.js` | Board rendering, click/drag input, animation, promotion chooser, move table, levels, side switching, FEN and PGN dialogs. |
 | `css/style.css` | Layout and board styling. |
 | `pieces/` | Merida piece set (SVG). |
+| `social-card.jpg` | The preview image for links to the site (Bluesky, X, Mastodon...), set by the meta tags in `index.html`. |
 | `test/` | `node test/perft.js` (move-generator correctness), `node test/engine-test.js` (tactics / speed), `node test/fen-test.js`, `node test/pgn-test.js`. |
 
 ## Engine protocol
